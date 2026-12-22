@@ -446,3 +446,38 @@ test('moving up is told as what it costs, not as a saving below zero', { options
   expect(said).toMatch(/extra for switching up: \$0\.00/)
   expect(said).not.toMatch(/\$-/)
 })
+
+test('a "no" stored by an older version does not move the chat', { options: ON }, async ($, on) => {
+  const steps: TurnStepInput[] = []
+  world(on, { model: OPUS, contextTokens: 2000 }, steps, [])
+  // 0.5.0 kept the model that was turned down; the engine keeps such values across an update.
+  on('state.get', { plugin: 'model-router', key: 'decision' } as never, () => ({ value: { value: { shape: 'decision-1', value: { tier: 'sonnet', effort: 'medium', delegate: 'inline', reason: 'x', source: 'classifier', declined: true } }, version: 1 } }) as never)
+  await $.session.start(START)
+  await step($, 't1', 0, OPUS)
+  expect(steps[0]?.model).toBe(OPUS)
+})
+
+test('a turn a skill ran on another model does not make it the chat\'s model', { options: ON }, async ($, on) => {
+  const steps: TurnStepInput[] = []
+  const w: World = { model: OPUS, contextTokens: 2000, answer: 'stay' }
+  world(on, w, steps, [])
+  await $.session.start(START)
+  await $.prompt.submit({ ...submit('/tidy'), command: { name: 'tidy', args: '' } })
+  await step($, 't1', 0, 'claude-sonnet-5-6') // the skill names its own model
+  await $.prompt.submit(submit('write unit tests for the date parser'))
+  // Sonnet would be a move from Opus: ask, and stay when told to.
+  expect(w.asked?.[0]).toMatch(/suggests Sonnet/)
+  await step($, 't2', 0, OPUS)
+  expect(steps[1]?.model).toBe(OPUS)
+})
+
+test('the card fits the pane it is drawn in', async ($, on) => {
+  const w: World = { model: OPUS, contextTokens: 2000, now: NOW, disk: { 'lifetime-stats-3': TOTALS } }
+  world(on, w, [], [])
+  await $.session.start(START)
+  await command($, 'poster')
+  const ui = await $.ui.mount({ plugin: 'model-router', surface: 'desktop', component: 'Pane', requestId: 'model-router', props: { ...PANE, bodyColumns: 50, placement: 'dock' } } as never)
+  const card = (await ui.find({ type: 'Svg' })) as unknown as { props: { source: string } }
+  expect(card.props.source.slice(0, 160)).toMatch(/viewBox="0 0 1080 1350" font-family/)
+  await ui.unmount()
+})

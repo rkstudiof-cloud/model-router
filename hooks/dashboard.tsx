@@ -61,7 +61,7 @@ export function drawDashboard(els: ElementTable, v: View, act: Act) {
         <Text bold>Your card</Text>
         <Text dimColor>Totals only. No messages, files or project names are ever on it.</Text>
         {Svg ? (
-          <Svg source={posterSvg(r, b.at, { ...v.prefs, headline: lead.id }, true)} isInteractive alt={`${lead.figure} ${lead.says}`} />
+          <Svg source={posterSvg(r, b.at, { ...v.prefs, headline: lead.id }, true).replace(/ width="1080" height="1350"/, '')} isInteractive alt={`${lead.figure} ${lead.says}`} />
         ) : (
           <Text>
             {lead.figure} {lead.says}

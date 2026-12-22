@@ -85,7 +85,8 @@ const P = 'model-router'
 
 // What you chose (off, pinned, your answers) is written with `lasts: 'transcript'`, so it holds when the chat is resumed.
 // Bump a shape tag when that value's fields change: older stored values are then read as the initial one.
-const decision = atom({ plugin: 'model-router', key: 'decision' } as const, null, { shape: 'decision-1' })
+// -2: in a declined decision `tier` became the model kept. Read the old way, a "no" to Sonnet moved a chat to Sonnet.
+const decision = atom({ plugin: 'model-router', key: 'decision' } as const, null, { shape: 'decision-2' })
 const stats = atom({ plugin: 'model-router', key: 'stats' } as const, EMPTY_STATS, { shape: 'stats-1' })
 const mode = atom({ plugin: 'model-router', key: 'mode' } as const, 'auto' as RouterMode)
 const forced = atom({ plugin: 'model-router', key: 'forced' } as const, null as Forced | null)
@@ -883,7 +884,10 @@ export const register: Register = (on, options) => {
           await update($, context, () => tokens)
           await update($, answering, () => u.model)
           await countCompacted($, u.model, tokens)
-          if (actual !== 'other') await update($, running, () => actual)
+          // The chat's own model is the one you selected or the router moved it to at your word. A skill or a
+          // fallback that ran on another for a turn does not make that one the chat's.
+          const selected = tierOf(await read($, sessionModel))
+          if (actual !== 'other' && (target?.model !== undefined || selected === 'other' || actual === selected)) await update($, running, () => actual)
         }
       }
     } catch {
