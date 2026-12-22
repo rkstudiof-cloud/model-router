@@ -44,7 +44,8 @@ function facts(r: Results, now: number): { value: string; label: string }[] {
   const chats = r.compactions ?? 0
   if (chats > 0) out.push({ value: short(chats), label: chats === 1 ? 'chat compacted' : 'chats compacted' })
   const c = r.checks
-  if (c && c.passed + c.failed >= 5) out.push({ value: `${Math.round((100 * c.passed) / (c.passed + c.failed))}%`, label: 'test runs passed' })
+  // A handful of runs says nothing about anyone.
+  if (c && c.passed + c.failed >= 20) out.push({ value: `${Math.round((100 * c.passed) / (c.passed + c.failed))}%`, label: 'test runs passed' })
   if (r.turns > 0) out.push({ value: short(r.turns), label: r.turns === 1 ? 'reply' : 'replies' })
   const days = daysSince(r.since, now)
   if (days > 1) out.push({ value: String(days), label: 'days in' })

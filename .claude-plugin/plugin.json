@@ -1,6 +1,6 @@
 {
   "name": "model-router",
-  "version": "0.9.2",
+  "version": "0.9.3",
   "description": "A dashboard for what Claude Code costs you, with long chats compacted when you say so and a card of your results to share. Can also suggest a model for each message.",
   "types": "./types/index.d.ts",
   "userConfig": {

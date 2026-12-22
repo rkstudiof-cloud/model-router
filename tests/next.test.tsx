@@ -344,6 +344,11 @@ describe('the poster', () => {
     expect(page).not.toMatch(/<img/)
     expect((page.match(/<script>/g) ?? []).length).toBe(1)
   })
+  test('leaves the test runs out until there are enough to mean something', () => {
+    const svg = (passed: number, failed: number) => posterSvg({ ...TOTALS, checks: { passed, failed } }, NOW, { theme: 'night' })
+    expect(svg(2, 4)).not.toMatch(/test runs passed/)
+    expect(svg(18, 2)).toMatch(/90%.*test runs passed/)
+  })
   test('writes numbers a person can read', () => {
     expect([7, 1284, 48_213, 999_600, 48_200_000, 2.5e9].map(short)).toEqual(['7', '1,284', '48K', '1M', '48.2M', '2.5B'])
   })
