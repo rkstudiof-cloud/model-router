@@ -24,7 +24,7 @@ Nothing else happens by default. No message is sized, no model or effort is chan
 
 Turning `keepMessageText` off also removes text an earlier version stored, the next time a session starts. The store is a file in the person's Claude Code folder, under `plugins/store`.
 
-`/router report` prints totals to share by hand: dates, counts, estimates and which settings are on. It has no names, paths or message text. `from` is empty when the totals began before version 0.8.0.
+`/router report` prints totals to share by hand: dates, counts, estimates and which settings are on. It has no names, paths or message text.
 
 ## Prices
 

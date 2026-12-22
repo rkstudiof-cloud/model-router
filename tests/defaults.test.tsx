@@ -330,3 +330,29 @@ test('switching the selected model while another is pinned says nothing', async 
   await $.classic.PostModelSwitch({ from_model: OPUS, to_model: 'claude-sonnet-5-6', requested_model: 'sonnet', source: 'sdk', context_tokens: 400_000, prompt_cache_warm: true, cache_ttl: '1h', estimated_cache_write_usd: 1.6, pricing: 'catalog' })
   expect(w.toasts ?? []).toEqual([])
 })
+
+test('savings count only what the router moved, not helpers Claude ran on a cheaper model', { options: { suggestModels: true } }, async ($, on) => {
+  const w: World = { model: OPUS, contextTokens: 2000, cacheRead: 400_000 }
+  world(on, w, [], [])
+  await $.session.start(START)
+  const saved = async () => (await command($, 'stats')).text?.match(/saved by switching: \$([\d.]+)/)?.[1]
+  for await (const _ of $.turn.step({ turnId: 'a1', index: 0, model: 'claude-haiku-5-5', effort: 'low', messageCount: 1, agentId: 'agent-1' })) {
+    // a helper, on the model Claude gave it
+  }
+  expect(await saved()).toBe('0.0000')
+  // Moved by the router, at your word: 401.2k tokens on Opus against Haiku.
+  w.answers = 'claude-haiku-5-5'
+  await $.prompt.submit(submit('rename foo to bar'))
+  await step($, 't1', 0, OPUS)
+  expect(Number(await saved()) > 0.05).toBe(true)
+})
+
+test('totals say when they began', async ($, on) => {
+  const w: World = { model: OPUS, contextTokens: 2000, disk: { 'lifetime-stats-2': { turns: 999 } } }
+  world(on, w, [], [])
+  await $.session.start(START)
+  await turn($, w, 't1', 2000)
+  const report = JSON.parse((await command($, 'report')).text ?? '')
+  expect(report.turns).toBe(1)
+  expect(report.from).toBe('1970-01-01') // the test clock starts at zero
+})

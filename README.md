@@ -1,7 +1,7 @@
 <p align="center"><img src="docs/banner.png" alt="model-router" width="100%"></p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.8.0-6366F1?style=flat-square" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.8.1-6366F1?style=flat-square" alt="Version">
   <img src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square" alt="MIT License">
   <img src="https://img.shields.io/badge/Claude%20Code-plugin-D97757?style=flat-square" alt="Claude Code plugin">
   <img src="https://img.shields.io/badge/TypeScript-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript">
@@ -103,6 +103,7 @@ Slash commands run on your own session model and effort. A session on a model th
 ## Limits
 
 - Costs are **estimates**: list prices from `hooks/route.ts`, corrected by what Claude Code itself charges for each call.
-- The baseline for switching prices the same tokens at your session model's rate, subagents included. It does not model how caching would have differed.
+- Only calls the router itself moved to another model count as saved by switching. Helper agents that Claude runs on a cheaper model by itself do not. How caching would have differed is not modelled.
+- All-time totals start again at 0.8.1: earlier ones counted those helper agents.
 - Subagents run on the model they were launched with. In a test on 40 real briefs launched without a model, only 8% of the cost was work a cheaper model should do.
 - Prompts typed while a turn is running are not routed, to protect the cache.
