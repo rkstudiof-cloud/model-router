@@ -19,7 +19,7 @@ export type Decision = {
   source: DecisionSource
   /** Set when the cache guard kept the previous model instead of switching. */
   held?: string
-  /** Set when the person turned down the suggested switch: the turn runs untouched. */
+  /** Set when the person turned down the suggested switch: `tier` is the model kept, its effort untouched. */
   declined?: boolean
 }
 
@@ -41,7 +41,21 @@ export type RouterStats = {
   escalations: number
   heldSwitches: number
   overrides: number
+  /** Chats compacted at your word; absent in totals kept by 0.6.0. */
+  compactions?: number
+  /** Times the router offered to compact a long chat. */
+  offers?: number
+  /** Estimated dollars those compactions saved, less what they cost: below zero until they pay back. */
+  chatSavedUsd?: number
+  /** When these totals began. */
+  since?: number
 }
+
+/** A chat the router compacted: its size before, then the tokens dropped once the next call shows them. */
+export type Compacted = { before: number; dropped?: number; autoCompactAt: number }
+
+/** What you answered when a chat got long: compact it after this reply (that turn only), every time, or not. */
+export type CompactPlan = 'no' | 'once' | 'always'
 
 /**
  * A quality signal about one turn of work, or about a suggested switch.
@@ -68,6 +82,8 @@ export type Feedback = {
   /** How the router chose for the judged turn, when it chose. */
   effort?: Effort
   source?: DecisionSource
+  /** The kind of task the router took it for, so kinds that go wrong can be given more effort. */
+  kind?: string
   /** True when the judged turn ran on a different model than the one you selected. */
   routed?: boolean
   /** Who read the signal: Haiku, the fallback rules, or your own action. */
@@ -81,6 +97,8 @@ export type LastTurn = {
   tier: ModelTier
   effort?: Effort
   source?: DecisionSource
+  /** The kind of task the router took it for, so kinds that go wrong can be given more effort. */
+  kind?: string
   routed: boolean
   answerTail: string
 }
@@ -108,6 +126,13 @@ declare module 'claude-code' {
       lock: TurnLock | null
       lastTurn: LastTurn | null
       reaction: string | null
+      turnedDown: readonly ModelTier[]
+      alwaysSwitch: boolean
+      context: number
+      longChatTold: number
+      compactPlan: CompactPlan
+      compacted: Compacted | null
+      answering: string | null
     }
   }
 }

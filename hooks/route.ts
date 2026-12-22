@@ -29,6 +29,41 @@ export function tierOf(model: string | null | undefined): ModelTier | 'other' {
 export const isTier = (s: string): s is ModelTier => (TIERS as readonly string[]).includes(s)
 export const isEffort = (s: string): s is Effort => s === 'low' || s === 'medium' || s === 'high'
 
+// ---------------------------------------------------------------- whose words are these
+
+// The app wraps notes, notifications and schedules in tags and sends them as prompts, sometimes
+// with the person's own words after them. Only those words say what the person wants.
+const INJECTED = 'system-reminder|task-notification|scheduled-task|side-sessions-event|ci-monitor-event|local-command-stdout|local-command-stderr|local-command-caveat'
+const INJECTED_BLOCK = new RegExp(`<(${INJECTED})\\b[^>]*>[\\s\\S]*?(?:</\\1>|$)`, 'gi')
+const INJECTED_START = new RegExp(`^\\s*<(?:${INJECTED})\\b`, 'i')
+
+/** The person's own words in a prompt; empty when all of it came from the app. */
+export const ownWords = (text: string): string => text.replace(INJECTED_BLOCK, '').trim()
+
+/** Your words without what you pasted; the paste itself when there is nothing else. */
+export const withoutPastes = (text: string): string => text.replace(/<(pasted_content)\b[^>]*>[\s\S]*?(?:<\/\1>|$)/gi, '').trim() || text
+
+export const startsInjected = (text: string): boolean => INJECTED_START.test(text)
+
+const AUTOMATED: readonly string[] = [
+  'task-notification',
+  'scheduled-trigger',
+  'peer',
+  'peer-send-message',
+  'projects-relay',
+  'coordinator',
+  'observer',
+  'observer-activity',
+  'auto-continuation',
+  // Written in Slack or Telegram: a question asked here would wait for someone who is not here.
+  'channel',
+  'slack-ping',
+]
+
+/** True for a prompt nobody typed in this session: a notification, a schedule, another session, a channel, a plugin. */
+export const isAutomated = (origin: { kind: string; asUser?: boolean } | undefined): boolean =>
+  origin !== undefined && (AUTOMATED.includes(origin.kind) || (origin.kind === 'plugin' && origin.asUser !== true))
+
 // ---------------------------------------------------------------- overrides
 
 export type Override = { tier?: ModelTier; effort?: Effort }
@@ -109,6 +144,34 @@ export function wilson(k: number, n: number): [number, number] {
 /** Below this many judged replies a rate is shown but called too few to trust. */
 export const MIN_JUDGED = 20
 
+/** The kind of task in a decision's reason, without what was only true of that one message. */
+export const kindOf = (d: Pick<Decision, 'source' | 'reason'>): string | undefined =>
+  d.source === 'heuristic' || d.source === 'classifier' ? d.reason.replace(/ \((?:capped at|raised)[^)]*\)/g, '') : undefined
+
+/**
+ * Kinds of task you correct more often than your work overall, by more than chance would explain:
+ * the low end of the kind's 95% range is above the overall rate.
+ */
+export function troubledKinds(all: readonly Feedback[]): Set<string> {
+  const judged = all.filter(f => VERDICTS.includes(f.signal) && !startsInjected(f.snippet))
+  const bad = (l: readonly Feedback[]) => l.filter(f => f.signal === 'correction').length
+  const overall = judged.length ? (100 * bad(judged)) / judged.length : 0
+  const out = new Set<string>()
+  for (const kind of new Set(judged.map(f => f.kind))) {
+    if (kind === undefined) continue
+    const mine = judged.filter(f => f.kind === kind)
+    if (mine.length >= MIN_JUDGED && wilson(bad(mine), mine.length)[0] > overall) out.add(kind)
+  }
+  return out
+}
+
+/** One effort level more for a kind of task that keeps being corrected. */
+export function raiseIfTroubled(d: Decision, troubled: ReadonlySet<string>): Decision {
+  const kind = kindOf(d)
+  if (d.effort === 'high' || kind === undefined || !troubled.has(kind)) return d
+  return { ...d, effort: d.effort === 'low' ? 'medium' : 'high', reason: `${d.reason} (raised: you often correct these)` }
+}
+
 const pct = (n: number, d: number) => (d ? `${Math.round((100 * n) / d)}%` : '-')
 const VERDICTS: readonly Signal[] = ['accepted', 'correction', 'doubt']
 
@@ -119,7 +182,9 @@ function rate(list: readonly Feedback[], s: Signal): string {
   return `${pct(k, list.length)} (${lo}-${hi}%)`
 }
 
-export function formatQuality(list: readonly Feedback[]): string {
+export function formatQuality(all: readonly Feedback[]): string {
+  // Before 0.6.0 app notifications were judged as if you had written them: leave those out.
+  const list = all.filter(f => !startsInjected(f.snippet))
   if (list.length === 0) return 'Model router: no quality signals yet. They build up as you work.'
   const replies = list.filter(f => (REACTIONS as readonly string[]).includes(f.signal))
   const judged = list.filter(f => VERDICTS.includes(f.signal))
@@ -141,6 +206,8 @@ export function formatQuality(list: readonly Feedback[]): string {
     lines.push(`  router changed your model  ${rate(routed, 'correction')} of ${routed.length}`)
     lines.push(`  your own model             ${rate(kept, 'correction')} of ${kept.length}`)
   }
+  const troubled = troubledKinds(all)
+  if (troubled.size) lines.push('', `Given more effort, because you correct them more than the rest: ${[...troubled].join('; ')}`)
   const asked = list.filter(f => f.signal === 'switch-accepted' || f.signal === 'switch-declined')
   if (asked.length) {
     lines.push('', 'Suggested switches:')
@@ -209,6 +276,13 @@ const QUESTION: Rule[] = [
   { re: /\b(?:translate|tl;?dr|one-liner|regex for)\b/i, w: 1, why: 'small text task' },
 ]
 
+// "What I want you to do is…", "Can you fix…": a request in the shape of a question.
+const REQUEST =
+  /^(?:(?:so|ok(?:ay)?|now|and|also|then|hey|hi)[,\s]+)*(?:what (?:i|we)(?:'d| would)? (?:want|need|like)\b|(?:can|could|would|will) you (?:please |now |also |just )*(?!(?:tell|explain|show|list|check|confirm|say|see|find|look)\b)\w+)/i
+
+/** Longer than this without a closing question mark, a message that opens like a question is not taken for one. */
+const QUESTION_MAX = 200
+
 const SEARCH =
   /\b(?:find|search|look|grep|locate|trace)\b.*\b(?:across|throughout|in|through) (?:the )?(?:whole |entire )?(?:codebase|repo(?:sitory)?|project|monorepo)\b|\bwhere (?:is|are)\b.*\b(?:used|defined|called|referenced|imported)\b|\ball (?:usages|references|callers|call sites)\b/i
 
@@ -250,7 +324,8 @@ export function heuristic(text: string): Guess {
   const hard = score(HARD, text)
   const std = score(STANDARD, text)
   const triv = score(TRIVIAL, text)
-  const ask = score(QUESTION, text)
+  const plainQuestion = !REQUEST.test(text.trim()) && (text.length <= QUESTION_MAX || /\?\s*$/.test(text))
+  const ask = plainQuestion ? score(QUESTION, text) : { w: 0, why: [] }
   const files = fileCount(text)
   const items = listItems(text)
   const long = text.length > 1500
@@ -309,31 +384,48 @@ export function heuristic(text: string): Guess {
 
 // ---------------------------------------------------------------- classifier
 
-export const CLASSIFIER_LABELS = [
-  'mechanical-edit-or-routine-command',
-  'quick-question-or-status-check',
-  'design-ux-writing-summary-or-decision',
-  'normal-coding-task',
-  'hard-reasoning-debugging-or-architecture',
-  'broad-codebase-search',
-  'several-independent-subtasks',
-] as const
+export const TASKS = ['routine', 'question', 'normal', 'hard', 'writing', 'search', 'several'] as const
+export type Task = (typeof TASKS)[number]
+
+// Two in three of this user's messages only approve something ("yes, start phase 0"), so the
+// size of the work is in the reply being approved: the classifier has to see it.
+export const TASK_SYSTEM = [
+  "You size the next piece of work for an AI coding assistant, to pick how strong a model it needs. You see the end of the assistant's previous reply and the person's new message. Answer with one label only.",
+  'When the message approves, picks an option or says to go ahead ("yes", "start it", "build that", "proceed to the next one"), judge the work it sets off, as the previous reply describes it, not the few words that approve it.',
+  '- routine: a mechanical edit or a command or two: rename, typo, commit, push, merge, run the tests, close or keep something, send what is already written.',
+  '- question: a quick question or a status check that needs little work.',
+  '- normal: ordinary building or fixing: a feature, a bug fix, resolving a conflict or failing check, testing something in an app, data changes, working through a list of tickets.',
+  '- hard: architecture, a new system or phase of a large project, tricky debugging, security, migrations.',
+  '- writing: design, UX, copy, scripts, emails, specs, plans, a summary, or advice on what to do.',
+  '- search: finding things across a whole codebase.',
+  '- several: three or more separate pieces of work that could run side by side.',
+].join('\n')
+
+export function taskPrompt(answerTail: string | undefined, text: string): string {
+  const prev = answerTail ? `PREVIOUS REPLY (its end):\n…${answerTail.slice(-1500)}\n\n` : ''
+  return `${prev}NEW MESSAGE:\n${text.slice(0, 4000)}\n\nLabel:`
+}
+
+export function parseTask(reply: string | undefined): Task | undefined {
+  const m = reply?.toLowerCase().match(/\b(routine|question|normal|hard|writing|search|several)\b/)
+  return m ? (m[1] as Task) : undefined
+}
 
 export function fromClassifier(label: string | undefined, fallback: Guess): Guess {
   switch (label) {
-    case 'mechanical-edit-or-routine-command':
+    case 'routine':
       return { tier: 'haiku', effort: 'low', delegate: 'inline', reason: 'classifier: mechanical edit', confident: true }
-    case 'quick-question-or-status-check':
+    case 'question':
       return { tier: 'sonnet', effort: 'low', delegate: 'inline', reason: 'classifier: question', confident: true }
-    case 'design-ux-writing-summary-or-decision':
+    case 'writing':
       return { tier: 'opus', effort: 'high', delegate: 'inline', reason: 'classifier: design, writing or decision', confident: true }
-    case 'normal-coding-task':
+    case 'normal':
       return { tier: 'sonnet', effort: 'medium', delegate: 'inline', reason: 'classifier: standard task', confident: true }
-    case 'hard-reasoning-debugging-or-architecture':
+    case 'hard':
       return { tier: 'opus', effort: 'high', delegate: 'inline', reason: 'classifier: hard task', confident: true }
-    case 'broad-codebase-search':
+    case 'search':
       return { tier: 'haiku', effort: 'low', delegate: 'scout', reason: 'classifier: codebase search', confident: true }
-    case 'several-independent-subtasks':
+    case 'several':
       return { tier: 'sonnet', effort: 'medium', delegate: 'parallel', reason: 'classifier: independent subtasks', confident: true }
     default:
       return fallback
@@ -434,24 +526,87 @@ export function decide(input: DecideInput): DecideOutput {
 }
 
 /**
- * Each model keeps its own prompt cache. Switching the main thread to a cheaper
- * model on a long conversation makes it re-read the whole context uncached, which
- * can cost more than it saves, so above `limit` tokens a downgrade is held.
- * Upgrades still go through: a hard task is worth the re-read.
+ * Model calls a turn takes and tokens each writes, from 55,995 of this user's calls over 30 days:
+ * a turn takes 5 at the median and 11 on average, and a call writes about 750 tokens.
  */
-export function guardSwitch(d: Decision, running: ModelTier | null, contextTokens: number, limit: number): Decision {
+export const TURN_STEPS: Record<Effort, number> = { low: 5, medium: 11, high: 11 }
+const STEP_OUTPUT = 750
+
+/** What writing to the cache costs against plain input. It lives an hour on a plan, often five minutes on an API key. */
+export type CacheTtl = '5m' | '1h'
+const CACHE_WRITE: Record<CacheTtl, number> = { '5m': 1.25, '1h': 2 }
+
+/**
+ * Dollars one turn saves by moving a chat of `contextTokens` from one model to another; negative
+ * when moving costs more. The new model has none of the chat in its cache, so its first call
+ * writes all of it, while staying re-reads it cheaply on every call.
+ */
+export function turnSaving(from: ModelTier, to: ModelTier, contextTokens: number, effort: Effort, ttl: CacheTtl = '1h'): { usd: number; share: number } {
+  const n = TURN_STEPS[effort]
+  const a = priceOf(from, contextTokens)
+  const b = priceOf(to, contextTokens)
+  const stay = (n * (contextTokens * a.read + STEP_OUTPUT * a.output)) / 1e6
+  const move = (contextTokens * (b.input * CACHE_WRITE[ttl] + (n - 1) * b.read) + n * STEP_OUTPUT * b.output) / 1e6
+  return { usd: stay - move, share: (stay - move) / stay }
+}
+
+/** A move has to save this much of the turn's cost: the step count is a guess. */
+const MIN_SHARE = 0.25
+
+/**
+ * Holds a downgrade that would cost more than it saves. Below `limit` tokens a chat is young and
+ * any model may take it. Above, only a move that pays for itself within the turn goes through:
+ * at current prices Haiku does up to about 100k tokens, Sonnet never. Upgrades always pass: a
+ * hard task is worth the re-read.
+ */
+export function guardSwitch(d: Decision, running: ModelTier | null, contextTokens: number, limit: number, ttl: CacheTtl = '1h'): Decision {
   if (!running || d.tier === running || contextTokens < limit) return d
   if (d.source === 'forced' || d.source === 'override' || d.source === 'escalation') return d
-  if (rank(d.tier) < rank(running)) {
-    const k = Math.round(contextTokens / 1000)
-    return {
-      ...d,
-      tier: running,
-      held: `kept ${LABEL[running]}: a switch to ${LABEL[d.tier]} would re-read ~${k}k tokens uncached`,
-    }
-  }
-  return d
+  if (rank(d.tier) > rank(running)) return d
+  if (turnSaving(running, d.tier, contextTokens, d.effort, ttl).share >= MIN_SHARE) return d
+  const k = Math.round(contextTokens / 1000)
+  return { ...d, tier: running, held: `kept ${LABEL[running]}: a switch to ${LABEL[d.tier]} would re-read ~${k}k tokens uncached` }
 }
+
+// ---------------------------------------------------------------- long chats
+
+/** What re-reading a chat of this size costs: on each model call, and on an average turn. */
+export function chatCost(model: string, contextTokens: number): { call: number; turn: number } {
+  const call = (contextTokens * priceOf(model, contextTokens).read) / 1e6
+  return { call, turn: call * TURN_STEPS.medium }
+}
+
+/** What a compacted chat holds, and the summary it takes to get there: 171 real compactions, median. */
+export const COMPACTED = 58_000
+const SUMMARY_OUTPUT = 8_000
+
+/**
+ * One compaction: read the chat, write the summary, and cache the short chat. It runs on the
+ * session's own model: when another model has been answering, that one has no cache to read from.
+ */
+export function compactCost(model: string, contextTokens: number, ttl: CacheTtl = '1h', isCached = true): number {
+  const p = priceOf(model, contextTokens)
+  return (contextTokens * (isCached ? p.read : p.input) + SUMMARY_OUTPUT * p.output + COMPACTED * p.input * CACHE_WRITE[ttl]) / 1e6
+}
+
+/**
+ * What one call saves in a chat the router compacted, against the same call with the dropped
+ * tokens still there. Nothing once the chat would have reached the engine's own compaction.
+ */
+export function compactedCallSaving(model: string, tokens: number, dropped: number, autoCompactAt: number): number {
+  return tokens + dropped >= autoCompactAt ? 0 : (dropped * priceOf(model, tokens + dropped).read) / 1e6
+}
+
+export const COMPACT_KEEP =
+  'Keep every open task, decision and its reason, file path, branch, pull request and issue number, what was checked and how, and any question still waiting for my answer.'
+
+/** The least a long-chat limit can be: well above what a compaction leaves, or it would not pay. */
+export const MIN_LONG_CHAT = 100_000
+
+/** After a notice, stay quiet until the chat has grown by this much more. */
+export const LONG_CHAT_STEP = 200_000
+
+export const kTokens = (n: number): string => `${Math.round(n / 1000)}k`
 
 // ---------------------------------------------------------------- delegation guidance
 
@@ -472,12 +627,72 @@ export function guidance(d: Decision, plugin: string): string | undefined {
 
 // ---------------------------------------------------------------- cost estimates
 
-/** Estimated list prices in US dollars per million tokens: [input, output]. Edit to match current pricing. */
-export const PRICE: Record<ModelTier | 'other', readonly [number, number]> = {
-  haiku: [1, 5],
-  sonnet: [3, 15],
-  opus: [5, 25],
-  other: [5, 25],
+/** List prices in US dollars per million tokens. Checked 2026-12-22 against platform.claude.com/docs/en/about-claude/pricing. */
+export type Price = { input: number; output: number; read: number }
+const price = (input: number, output: number, read: number): Price => ({ input, output, read })
+
+/** The version in a model id as major.minor (claude-opus-5-6 -> 5.6), or null for an alias such as "opus". */
+function versionOf(model: string): number | null {
+  const m = model.match(/(?:opus|sonnet|haiku|fable|mythos)-(\d{1,2})(?:-(\d{1,2})(?!\d))?/i)
+  return m ? Number(m[1]) + Number(m[2] ?? 0) / 10 : null
+}
+
+/**
+ * How far the engine's own prices are from the table below, by model. The engine knows new prices
+ * with each release, and the rates an organization has agreed (its managed `modelPricing`).
+ */
+const scales = new Map<string, number>()
+const seen = new Map<string, number[]>()
+const SAMPLES = 20
+
+export const priceScales = (): Record<string, number> => Object.fromEntries(scales)
+
+export function loadPriceScales(stored: unknown): void {
+  scales.clear()
+  seen.clear()
+  if (typeof stored !== 'object' || stored === null) return
+  for (const [model, k] of Object.entries(stored)) if (typeof k === 'number' && k > 0.02 && k < 50) scales.set(model, k)
+}
+
+/**
+ * Learns from one call: what the engine's running cost rose by, against the table's price for the
+ * same tokens. Anything else that finished meanwhile (a subagent, a Haiku call) only adds to that
+ * rise, so the lowest of the recent readings is the call's own price. True when the scale moved.
+ */
+export function learnPrice(model: string, u: Usage, engineUsd: number): boolean {
+  const table = usd(tablePrice(model, promptOf(u)), u)
+  if (!(table > 0) || !(engineUsd > 0)) return false
+  const k = engineUsd / table
+  if (k < 0.02 || k > 50) return false
+  const list = [...(seen.get(model) ?? []), k].slice(-SAMPLES)
+  seen.set(model, list)
+  if (list.length < 3) return false
+  const scale = Math.min(...list)
+  if (Math.abs(scale / (scales.get(model) ?? 1) - 1) < 0.03) return false
+  scales.set(model, scale)
+  return true
+}
+
+/** The table's price, corrected by what the engine charges for that model. */
+export function priceOf(model: string, promptTokens = 0): Price {
+  const p = tablePrice(model, promptTokens)
+  // An alias ("opus") takes the correction of the newest model of its family seen so far.
+  const family = tierOf(model)
+  const id = scales.has(model) || versionOf(model) !== null ? model : [...scales.keys()].filter(m => tierOf(m) === family).sort((a, b) => (versionOf(b) ?? 0) - (versionOf(a) ?? 0))[0]
+  const k = (id === undefined ? undefined : scales.get(id)) ?? 1
+  return k === 1 ? p : { input: p.input * k, output: p.output * k, read: p.read * k }
+}
+
+/** List prices. An id without a version is priced as the newest model of its family. */
+function tablePrice(model: string, promptTokens = 0): Price {
+  const v = versionOf(model) ?? Infinity
+  if (/fable|mythos/i.test(model)) return v >= 5.2 ? price(8, 40, 0.2) : v >= 5.1 ? price(10, 50, 0.25) : price(10, 50, 1)
+  if (/haiku/i.test(model)) {
+    if (v < 5.5) return price(1, 5, 0.1)
+    return promptTokens > 100_000 ? price(0.5, 2.5, 0.05) : price(0.1, 0.5, 0.01)
+  }
+  if (/sonnet/i.test(model)) return v >= 5.5 ? price(2, 10, 0.1) : v >= 5 ? price(2, 10, 0.2) : price(3, 15, 0.3)
+  return v >= 5.5 ? price(4, 20, 0.2) : price(5, 25, 0.5)
 }
 
 export type Usage = {
@@ -485,18 +700,25 @@ export type Usage = {
   output_tokens: number
   cache_read_input_tokens: number
   cache_creation_input_tokens: number
+  /** The part of the cache writes kept for an hour (2x input); the rest are five-minute writes (1.25x). */
+  ephemeral_1h_input_tokens?: number
 }
 
-export function estUsd(tier: ModelTier | 'other', u: Usage): number {
-  const [inp, out] = PRICE[tier]
+const promptOf = (u: Usage): number => u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens
+
+function usd(p: Price, u: Usage): number {
+  const hour = Math.min(u.ephemeral_1h_input_tokens ?? 0, u.cache_creation_input_tokens)
   return (
-    (u.input_tokens * inp +
-      u.cache_creation_input_tokens * inp * 1.25 +
-      u.cache_read_input_tokens * inp * 0.1 +
-      u.output_tokens * out) /
+    (u.input_tokens * p.input +
+      (u.cache_creation_input_tokens - hour) * p.input * 1.25 +
+      hour * p.input * 2 +
+      u.cache_read_input_tokens * p.read +
+      u.output_tokens * p.output) /
     1e6
   )
 }
+
+export const estUsd = (model: string, u: Usage): number => usd(priceOf(model, promptOf(u)), u)
 
 export const EMPTY_STATS: RouterStats = {
   turns: 0,
@@ -507,6 +729,9 @@ export const EMPTY_STATS: RouterStats = {
   escalations: 0,
   heldSwitches: 0,
   overrides: 0,
+  compactions: 0,
+  offers: 0,
+  chatSavedUsd: 0,
 }
 
 export function addStats(a: RouterStats, b: Partial<RouterStats>): RouterStats {
@@ -525,26 +750,62 @@ export function addStats(a: RouterStats, b: Partial<RouterStats>): RouterStats {
     escalations: a.escalations + (b.escalations ?? 0),
     heldSwitches: a.heldSwitches + (b.heldSwitches ?? 0),
     overrides: a.overrides + (b.overrides ?? 0),
+    // Totals kept by 0.6.0 and 0.7.0 lack some of these.
+    compactions: (a.compactions ?? 0) + (b.compactions ?? 0),
+    offers: (a.offers ?? 0) + (b.offers ?? 0),
+    chatSavedUsd: (a.chatSavedUsd ?? 0) + (b.chatSavedUsd ?? 0),
+    ...(a.since !== undefined || b.since !== undefined ? { since: a.since ?? b.since } : {}),
   }
 }
 
 /**
  * What switching to `tier` costs up front on a chat of `contextTokens`: the new model has no
- * cache for this chat, so its first request writes the whole context to cache (1.25x input).
- * Staying put re-reads it from cache at 0.1x. Choosing the model at the start of a chat is cheap;
+ * cache for this chat, so its first request writes the whole context to cache.
+ * Staying put re-reads it from cache at a small fraction of that. Choosing the model at the start of a chat is cheap;
  * switching in a long one costs more than a few cheaper steps save.
  */
-export const switchCost = (tier: ModelTier, contextTokens: number): number => (contextTokens * PRICE[tier][0] * 1.25) / 1_000_000
+export const switchCost = (tier: ModelTier, contextTokens: number, ttl: CacheTtl = '1h'): number =>
+  (contextTokens * priceOf(tier, contextTokens).input * CACHE_WRITE[ttl]) / 1_000_000
 
 export const money = (n: number): string => (n < 0.01 ? `$${n.toFixed(4)}` : `$${n.toFixed(2)}`)
 
-export function formatStats(s: RouterStats, title: string): string {
+/** `suggests`: whether the router suggests models here; without it there is no switching to report. */
+export function formatStats(s: RouterStats, title: string, suggests: boolean): string {
   const saved = s.baselineUsd - s.estUsd
   const pct = s.baselineUsd > 0 ? Math.round((saved / s.baselineUsd) * 100) : 0
-  return [
-    `${title}`,
+  const chat = s.chatSavedUsd ?? 0
+  const lines = [
+    title,
     `  turns: ${s.turns}   model calls: Haiku ${s.steps.haiku} · Sonnet ${s.steps.sonnet} · Opus ${s.steps.opus}${s.steps.other ? ` · other ${s.steps.other}` : ''}`,
-    `  estimated cost: ${money(s.estUsd)}   on your session model: ${money(s.baselineUsd)}   saved: ${money(saved)} (${pct}%)`,
-    `  classifier calls: ${s.classifierCalls}   escalations: ${s.escalations}   held switches: ${s.heldSwitches}   overrides: ${s.overrides}`,
-  ].join('\n')
+    `  estimated cost: ${money(s.estUsd)}`,
+    `  long chats: offered to compact ${s.offers ?? 0}   compacted ${s.compactions ?? 0}   ${chat < 0 ? `not yet paid back: ${money(-chat)}` : `saved: ${money(chat)}`}`,
+  ]
+  if (suggests) {
+    lines.push(
+      `  on your session model: ${money(s.baselineUsd)}   saved by switching: ${money(saved)} (${pct}%)`,
+      `  classifier calls: ${s.classifierCalls}   escalations: ${s.escalations}   held switches: ${s.heldSwitches}   overrides: ${s.overrides}`,
+    )
+  }
+  return lines.join('\n')
+}
+
+/** Totals to hand to whoever runs a trial. Counts and estimates only: no names, paths or message text. */
+export function formatReport(s: RouterStats, f: readonly Feedback[], settings: Record<string, unknown>, now: number): string {
+  const count = (signal: Signal) => f.filter(x => x.signal === signal).length
+  const day = (t: number) => new Date(t).toISOString().slice(0, 10)
+  return JSON.stringify(
+    {
+      from: s.since === undefined ? null : day(s.since),
+      to: day(now),
+      turns: s.turns,
+      modelCalls: s.steps,
+      estimatedUsd: Number(s.estUsd.toFixed(2)),
+      longChats: { offered: s.offers ?? 0, compacted: s.compactions ?? 0, savedUsd: Number((s.chatSavedUsd ?? 0).toFixed(2)) },
+      switches: { accepted: count('switch-accepted'), declined: count('switch-declined') },
+      replies: { accepted: count('accepted'), corrected: count('correction'), doubted: count('doubt') },
+      settings,
+    },
+    null,
+    2,
+  )
 }

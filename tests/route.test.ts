@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'claude-code/testing'
 
 import type { Decision } from '../types'
-import { decide, detectOverride, formatQuality, fromClassifier, guardSwitch, heuristic, isFollowUp, parseReaction, reactionPrompt, ruleReaction, switchCost, wilson } from '../hooks/route'
+import { decide, detectOverride, estUsd, learnPrice, loadPriceScales, ownWords, priceOf, priceScales, raiseIfTroubled, troubledKinds, turnSaving, formatQuality, fromClassifier, guardSwitch, heuristic, isFollowUp, parseReaction, reactionPrompt, ruleReaction, switchCost, wilson } from '../hooks/route'
 
 const base = { last: null, forced: null, failStreak: 0, maxTier: 'opus' as const, escalateAfter: 2 }
 
@@ -166,13 +166,111 @@ describe('quality signals', () => {
 describe('evidence-based routing', () => {
   test('the classifier never sends a question to Haiku', () => {
     const g = heuristic('hmm')
-    expect(fromClassifier('quick-question-or-status-check', g).tier).toBe('sonnet')
-    expect(fromClassifier('mechanical-edit-or-routine-command', g).tier).toBe('haiku')
-    expect(fromClassifier('design-ux-writing-summary-or-decision', g).tier).toBe('opus')
+    expect(fromClassifier('question', g).tier).toBe('sonnet')
+    expect(fromClassifier('routine', g).tier).toBe('haiku')
+    expect(fromClassifier('writing', g).tier).toBe('opus')
   })
   test('a switch in a long chat costs a full uncached re-read', () => {
-    // 150k tokens to Sonnet at $3/M input, written to cache at 1.25x.
-    expect(Math.round(switchCost('sonnet', 150_000) * 10000)).toBe(5625)
-    expect(Math.round(switchCost('haiku', 10_000) * 10000)).toBe(125)
+    // 150k tokens to Sonnet at $2/M input, written to the one-hour cache at 2x.
+    expect(Math.round(switchCost('sonnet', 150_000) * 10000)).toBe(6000)
+    // Haiku costs five times as much once the prompt passes 100k tokens.
+    expect(Math.round(switchCost('haiku', 80_000) * 10000)).toBe(160)
+    expect(Math.round(switchCost('haiku', 200_000) * 10000)).toBe(2000)
+  })
+})
+
+describe('prices', () => {
+  test('each model version has its own price', () => {
+    expect(priceOf('claude-opus-5-6')).toEqual({ input: 4, output: 20, read: 0.2 })
+    expect(priceOf('claude-opus-5')).toEqual({ input: 5, output: 25, read: 0.5 })
+    expect(priceOf('claude-opus-4-20250514').read).toBe(0.5)
+    expect(priceOf('claude-haiku-4-5-20251001')).toEqual({ input: 1, output: 5, read: 0.1 })
+    expect(priceOf('claude-fable-5-2[1m]').output).toBe(40)
+    expect(priceOf('opus')).toEqual(priceOf('claude-opus-5-6'))
+  })
+  test('one-hour cache writes cost 2x input, five-minute ones 1.25x', () => {
+    const u = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 1_000_000 }
+    expect(estUsd('claude-opus-5-6', u)).toBe(5)
+    expect(estUsd('claude-opus-5-6', { ...u, ephemeral_1h_input_tokens: 1_000_000 })).toBe(8)
+  })
+})
+
+describe('whose words', () => {
+  test('app notes are dropped and your words kept', () => {
+    expect(ownWords('<system-reminder>a</system-reminder> fix it <system-reminder>b</system-reminder>')).toBe('fix it')
+    expect(ownWords('<task-notification> cut off')).toBe('')
+    expect(ownWords('why does <div> overflow?')).toBe('why does <div> overflow?')
+  })
+  test('/router quality leaves out notifications judged by older versions', () => {
+    expect(formatQuality([{ at: 0, signal: 'correction', tier: 'opus', by: 'haiku', snippet: '<task-notification> x' }])).toMatch(/no quality signals yet/)
+  })
+})
+
+describe('requests shaped like questions', () => {
+  for (const text of [
+    'What I want you to do now is update the model router version by first analyzing it and fixing major issues',
+    'Can you wire the export button to the report?',
+    'ok, could you please sort out the billing emails',
+  ]) {
+    test(`asks the classifier: ${text.slice(0, 40)}`, () => expect(decide({ ...base, text }).needsClassifier).toBe(true))
+  }
+  for (const text of ['can you explain this config?', 'what does this function return?', 'which port does it use'])
+    test(`stays a question: ${text}`, () => expect(heuristic(text).effort).toBe('low'))
+})
+
+describe('does a switch pay for itself', () => {
+  test('Haiku does in a mid-sized chat, not a huge one; Sonnet does not', () => {
+    expect(turnSaving('opus', 'haiku', 80_000, 'low').usd).toBeGreaterThan(0.1)
+    expect(turnSaving('opus', 'haiku', 900_000, 'low').usd).toBeLessThan(0)
+    expect(turnSaving('opus', 'sonnet', 60_000, 'medium').usd).toBeLessThan(0)
+  })
+})
+
+describe('learning from corrections', () => {
+  const f = (kind: string, signal: 'correction' | 'accepted', n: number) =>
+    Array.from({ length: n }, () => ({ at: 0, signal, tier: 'opus' as const, by: 'haiku' as const, snippet: 'x', kind }))
+  const d: Decision = { tier: 'opus', effort: 'low', delegate: 'inline', reason: 'question', source: 'heuristic' }
+
+  test('a kind of task corrected far more than the rest gets more effort', () => {
+    const troubled = troubledKinds([...f('question', 'correction', 20), ...f('question', 'accepted', 10), ...f('bug fix', 'accepted', 60)])
+    expect([...troubled]).toEqual(['question'])
+    expect(raiseIfTroubled(d, troubled).effort).toBe('medium')
+    expect(raiseIfTroubled({ ...d, reason: 'bug fix' }, troubled).effort).toBe('low')
+  })
+  test('a few corrections prove nothing', () => {
+    expect(troubledKinds([...f('question', 'correction', 8), ...f('bug fix', 'accepted', 60)]).size).toBe(0)
+  })
+})
+
+describe('prices follow the engine', () => {
+  const u = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 1_000_000, cache_creation_input_tokens: 0 } // $0.20 at the table's Opus price
+  const M = 'claude-opus-5-6'
+
+  test('an agreed rate is picked up after three calls, and used for the family alias too', () => {
+    loadPriceScales({})
+    expect([0.1, 0.1, 0.1].map(x => learnPrice(M, u, x))).toEqual([false, false, true])
+    expect(Math.round(priceOf(M).read * 1000)).toBe(0.1 * 1000)
+    expect(Math.round(priceOf('opus').input * 1000)).toBe(2 * 1000)
+    expect(priceOf('claude-sonnet-5-6').input).toBe(2)
+    loadPriceScales({})
+  })
+  test('other work finishing meanwhile does not raise the price', () => {
+    loadPriceScales({})
+    for (const x of [0.9, 0.2, 0.5, 0.2]) learnPrice(M, u, x)
+    expect(Math.round(priceOf(M).read * 1000)).toBe(0.2 * 1000)
+    expect(priceScales()).toEqual({})
+  })
+  test('a price rise is followed once the older calls are out of sight', () => {
+    loadPriceScales({})
+    for (let i = 0; i < 20; i++) learnPrice(M, u, 0.2)
+    for (let i = 0; i < 20; i++) learnPrice(M, u, 0.3)
+    expect(Math.round(priceOf(M).read * 1000)).toBe(0.3 * 1000)
+    loadPriceScales({})
+  })
+  test('nonsense from the engine or the store is ignored', () => {
+    loadPriceScales({ a: 'x', b: 0, c: 1e9 })
+    expect(priceScales()).toEqual({})
+    for (const x of [0, -1, NaN, 500]) expect(learnPrice(M, u, x)).toBe(false)
+    loadPriceScales(null)
   })
 })
