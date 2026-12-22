@@ -19,7 +19,7 @@ export type Decision = {
   source: DecisionSource
   /** Set when the cache guard kept the previous model instead of switching. */
   held?: string
-  /** Set when the person turned down the suggested switch: the turn runs untouched. */
+  /** Set when the person turned down the suggested switch: `tier` is the model kept, its effort untouched. */
   declined?: boolean
 }
 
@@ -68,6 +68,8 @@ export type Feedback = {
   /** How the router chose for the judged turn, when it chose. */
   effort?: Effort
   source?: DecisionSource
+  /** The kind of task the router took it for, so kinds that go wrong can be given more effort. */
+  kind?: string
   /** True when the judged turn ran on a different model than the one you selected. */
   routed?: boolean
   /** Who read the signal: Haiku, the fallback rules, or your own action. */
@@ -81,6 +83,8 @@ export type LastTurn = {
   tier: ModelTier
   effort?: Effort
   source?: DecisionSource
+  /** The kind of task the router took it for, so kinds that go wrong can be given more effort. */
+  kind?: string
   routed: boolean
   answerTail: string
 }
@@ -108,6 +112,10 @@ declare module 'claude-code' {
       lock: TurnLock | null
       lastTurn: LastTurn | null
       reaction: string | null
+      turnedDown: readonly ModelTier[]
+      alwaysSwitch: boolean
+      context: number
+      longChatTold: number
     }
   }
 }

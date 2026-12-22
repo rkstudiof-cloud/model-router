@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On, TurnStepInput } from 'claude-code'
 
-type World = { model: string; contextTokens: number; classify?: string; classifyThrows?: boolean; answer?: 'switch' | 'stay' | 'dismiss'; asked?: string[]; judge?: string; judgeThrows?: boolean; judged?: string[] }
+type World = { model: string; contextTokens: number; classify?: string; classifyThrows?: boolean; answer?: 'switch' | 'stay' | 'always' | 'dismiss'; asked?: string[]; judge?: string; judgeThrows?: boolean; judged?: string[]; sized?: string[]; toasts?: string[] }
 
 // The engine beneath the plugin: each hook answers a call the mod makes on `$`.
 function world(on: On, w: World, steps: TurnStepInput[], statuses: string[]) {
@@ -14,26 +14,30 @@ function world(on: On, w: World, steps: TurnStepInput[], statuses: string[]) {
   on('session.usage', () => ({
     value: { startedAt: 0, context: { tokens: w.contextTokens, window: 200_000 }, rateLimits: [], cost: { usd: 0 } },
   }))
-  on('model.classify', () => {
-    if (w.classifyThrows) throw new Error('api down')
-    return { value: w.classify }
-  })
   on('ui.status', (_, e) => {
     statuses.push(String((e as { text?: string }).text ?? ''))
     return { value: undefined }
   })
-  on('ui.toast', () => ({ value: undefined }))
+  on('ui.toast', (_, e) => {
+    ;(w.toasts ??= []).push(JSON.stringify(e))
+    return { value: undefined }
+  })
   on('model.complete', (_, e) => {
+    if (/size the next piece of work/.test(String(e.system))) {
+      ;(w.sized ??= []).push(e.prompt)
+      if (w.classifyThrows) throw new Error('api down')
+      return { value: { isAnswered: true, text: w.classify ?? '', usage: { input_tokens: 1, output_tokens: 1 } } as never }
+    }
     ;(w.judged ??= []).push(String((e as { prompt?: unknown }).prompt))
     if (w.judgeThrows) throw new Error('api down')
-    return { value: { isAnswered: true, text: w.judge ?? '', usage: { input_tokens: 1, output_tokens: 1 } } }
+    return { value: { isAnswered: true, text: w.judge ?? '', usage: { input_tokens: 1, output_tokens: 1 } } as never }
   })
   // $.ui.ask is a call of the AskUserQuestion tool: answer it as the person would.
   on('tool.call', { tool: 'AskUserQuestion' }, (_, e) => {
     const q = (e as unknown as { questions: { question: string; options: { label: string }[] }[] }).questions[0]!
     ;(w.asked ??= []).push(q.question)
     if (w.answer === 'dismiss') return { deny: 'dismissed' }
-    const label = q.options[w.answer === 'stay' ? 1 : 0]!.label
+    const label = q.options[w.answer === 'stay' ? 1 : w.answer === 'always' ? 2 : 0]!.label
     return { result: { questions: [q], answers: { [q.question]: label } } }
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -167,16 +171,16 @@ test('the question shows what a switch costs in a longer chat', async ($, on) =>
 
   await $.prompt.submit(submit('rename getUser to fetchUser'))
 
-  expect(w.asked?.[0]).toMatch(/re-reads this 12k-token chat without the cache \(about \$0\.01\)/)
+  expect(w.asked?.[0]).toMatch(/re-reads this 12k-token chat without the cache \(about \$0\.0024\) and still saves about \$0\.08/)
 })
 
-test('a downgrade past 20k tokens is held without asking', async ($, on) => {
+test('a downgrade that would not pay for itself is held without asking', async ($, on) => {
   const steps: TurnStepInput[] = []
-  const w: World = { model: 'claude-opus-5-5', contextTokens: 25_000, answer: 'switch' }
+  const w: World = { model: 'claude-opus-5-5', contextTokens: 60_000, answer: 'switch' }
   world(on, w, steps, [])
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
 
-  await $.prompt.submit(submit('rename getUser to fetchUser'))
+  await $.prompt.submit(submit('write unit tests for the date parser'))
   await step($, 't1', 0, 'claude-opus-5-5')
 
   expect(w.asked ?? []).toEqual([])
@@ -357,4 +361,186 @@ test('the band shows the decision on every surface and pauses on press', async (
   await ui.press({ key: 'pause' })
   expect((await ui.find({ type: 'Text', text: /Router off/ }))?.text).toMatch(/Router off/)
   await ui.unmount()
+})
+
+// ---------------------------------------------------------------- found in real use, fixed in 0.6.0
+
+const command = ($: Engine, args: string) =>
+  $.command.run({ command: 'router', args, origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } } as never)
+
+test('a notification nobody typed is not routed, asked about or judged', async ($, on) => {
+  const steps: TurnStepInput[] = []
+  const w: World = { model: 'claude-opus-5-6', contextTokens: 2000, judge: 'correction' }
+  world(on, w, steps, [])
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.prompt.submit(submit('design the architecture for billing'))
+  await step($, 't1', 0, 'claude-opus-5-6')
+  await finish($, 't1', 'Here is the design.')
+
+  await $.prompt.submit(submit('<task-notification> <task-id>a1</task-id> rename foo to bar </task-notification>'))
+  await $.prompt.submit(submit('<scheduled-task name="x" file="/y">fix the typo in the README</scheduled-task>'))
+  await $.prompt.submit({ ...submit('rename foo to bar'), origin: { kind: 'peer' as const } })
+  await step($, 't2', 0, 'claude-opus-5-6')
+  await finish($, 't2', 'Noted.')
+
+  expect(w.asked ?? []).toEqual([])
+  expect(w.judged ?? []).toEqual([])
+  expect(steps[1]?.model).toBe('claude-opus-5-6')
+})
+
+test('only your own words are routed when the app puts a note in front of them', async ($, on) => {
+  const steps: TurnStepInput[] = []
+  world(on, { model: 'claude-opus-5-6', contextTokens: 2000 }, steps, [])
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.prompt.submit(submit('<system-reminder>Security: migrate the architecture.</system-reminder>\nrename foo to bar'))
+  await step($, 't1', 0, 'claude-opus-5-6')
+  expect(steps[0]?.model).toBe('haiku')
+})
+
+test('saying no keeps the model you were on, and "yes" after it does not ask again', async ($, on) => {
+  const steps: TurnStepInput[] = []
+  const w: World = { model: 'claude-opus-5-6', contextTokens: 2000, answer: 'switch' }
+  world(on, w, steps, [])
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.prompt.submit(submit('rename getUser to fetchUser'))
+  await step($, 't1', 0, 'claude-opus-5-6')
+
+  w.answer = 'stay' // "Stay on Haiku"
+  await $.prompt.submit(submit('design the architecture for billing'))
+  await step($, 't2', 0, 'claude-opus-5-6')
+  await $.prompt.submit(submit('yes'))
+  await step($, 't3', 0, 'claude-opus-5-6')
+
+  expect(steps.map(s => s.model)).toEqual(['haiku', 'haiku', 'haiku'])
+  expect(w.asked?.length).toBe(2)
+})
+
+test('a model you turned down is not suggested again until /router auto', async ($, on) => {
+  const w: World = { model: 'claude-opus-5-6', contextTokens: 2000, answer: 'stay' }
+  world(on, w, [], [])
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.prompt.submit(submit('rename getUser to fetchUser'))
+  await $.prompt.submit(submit('fix the typo in the README'))
+  expect(w.asked?.length).toBe(1)
+  await command($, 'auto')
+  await $.prompt.submit(submit('fix the typo in the README'))
+  expect(w.asked?.length).toBe(2)
+})
+
+test('a model the router cannot rank is left alone', async ($, on) => {
+  const steps: TurnStepInput[] = []
+  const w: World = { model: 'claude-fable-5-2', contextTokens: 300_000 }
+  world(on, w, steps, [])
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.prompt.submit(submit('fix the typo in the README'))
+  await step($, 't1', 0, 'claude-fable-5-2')
+  expect(w.asked ?? []).toEqual([])
+  expect(steps[0]?.model).toBe('claude-fable-5-2')
+  expect(steps[0]?.effort).toBe('high')
+})
+
+test('a hard task never lowers a session set to max effort', async ($, on) => {
+  const steps: TurnStepInput[] = []
+  world(on, { model: 'claude-opus-5-6', contextTokens: 2000 }, steps, [])
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.prompt.submit(submit('design the architecture for billing'))
+  for await (const _ of $.turn.step({ turnId: 't1', index: 0, model: 'claude-opus-5-6', effort: 'max', messageCount: 3 })) {
+    // drain
+  }
+  expect(steps[0]?.effort).toBe('max')
+})
+
+test('a slash command does not inherit the last message\'s cheap pick', async ($, on) => {
+  const steps: TurnStepInput[] = []
+  world(on, { model: 'claude-opus-5-6', contextTokens: 2000 }, steps, [])
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.prompt.submit(submit('rename getUser to fetchUser'))
+  await step($, 't1', 0, 'claude-opus-5-6')
+  await $.prompt.submit({ ...submit('/code-review high'), command: { name: 'code-review', args: 'high' } })
+  await step($, 't2', 0, 'claude-opus-5-6')
+  expect(steps.map(s => s.model)).toEqual(['haiku', 'claude-opus-5-6'])
+})
+
+test('/router force also holds for a command', async ($, on) => {
+  const steps: TurnStepInput[] = []
+  world(on, { model: 'claude-opus-5-6', contextTokens: 2000 }, steps, [])
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await command($, 'force sonnet')
+  await $.prompt.submit({ ...submit('/code-review'), command: { name: 'code-review', args: '' } })
+  await step($, 't1', 0, 'claude-opus-5-6')
+  expect(steps[0]?.model).toBe('sonnet')
+})
+
+test('a classifier answer respects maxTier', { options: { maxTier: 'haiku' } }, async ($, on) => {
+  const steps: TurnStepInput[] = []
+  world(on, { model: 'claude-haiku-5-5', contextTokens: 2000, classify: 'normal' }, steps, [])
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.prompt.submit(submit('hmm, thoughts on this approach overall'))
+  await step($, 't1', 0, 'claude-haiku-5-5')
+  expect(steps[0]?.model).toBe('claude-haiku-5-5')
+})
+
+test('steps that finish together are all counted in the lifetime totals', async ($, on) => {
+  world(on, { model: 'claude-opus-5-6', contextTokens: 2000 }, [], [])
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await Promise.all([0, 1, 2, 3, 4].map(i => step($, `p${i}`, 0, 'claude-opus-5-6')))
+  expect((await command($, 'stats')).text).toMatch(/All sessions\n.*Opus 5/)
+})
+
+test('the classifier sees the reply that a go-ahead approves', async ($, on) => {
+  const steps: TurnStepInput[] = []
+  const w: World = { model: 'claude-opus-5-6', contextTokens: 2000, classify: 'hard' }
+  world(on, w, steps, [])
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.prompt.submit(submit('design the architecture for billing'))
+  await step($, 't1', 0, 'claude-opus-5-6')
+  await finish($, 't1', 'Phase 0 rebuilds the ledger. Should I start it?')
+  await $.prompt.submit(submit('Yes, start Phase 0'))
+  await step($, 't2', 0, 'claude-opus-5-6')
+  expect(w.sized?.[0]).toMatch(/Phase 0 rebuilds the ledger[\s\S]*Yes, start Phase 0/)
+  expect(steps[1]?.effort).toBe('high')
+})
+
+test('Haiku is suggested in a longer chat when it still pays for itself', async ($, on) => {
+  const w: World = { model: 'claude-opus-5-6', contextTokens: 80_000, answer: 'stay' }
+  world(on, w, [], [])
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.prompt.submit(submit('commit this'))
+  expect(w.asked?.[0]).toMatch(/still saves about \$0\.1/)
+})
+
+test('"Always switch in this chat" stops the questions', async ($, on) => {
+  const steps: TurnStepInput[] = []
+  const w: World = { model: 'claude-opus-5-6', contextTokens: 2000, answer: 'always' }
+  world(on, w, steps, [])
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.prompt.submit(submit('rename getUser to fetchUser'))
+  await step($, 't1', 0, 'claude-opus-5-6')
+  await $.prompt.submit(submit('design the architecture for billing'))
+  await step($, 't2', 0, 'claude-opus-5-6')
+  expect(w.asked?.length).toBe(1)
+  expect(steps[0]?.model).toBe('haiku')
+  expect(steps[1]?.model).toBe('claude-opus-5-6')
+})
+
+test('a long chat is pointed out once, then again only after it has grown', async ($, on) => {
+  const w: World = { model: 'claude-opus-5-6', contextTokens: 400_000 }
+  world(on, w, [], [])
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const say = () => $.prompt.submit(submit('there is a race condition in the job queue'))
+  await say()
+  await say()
+  expect(w.toasts?.length).toBe(1)
+  // 400k x $0.20/M x 11 calls
+  expect(w.toasts?.[0]).toMatch(/400k tokens.*\$0\.88 a message/)
+  w.contextTokens = 610_000
+  await say()
+  expect(w.toasts?.length).toBe(2)
+})
+
+test('a pasted list is not taken for several tasks', async ($, on) => {
+  world(on, { model: 'claude-sonnet-5-6', contextTokens: 2000, classify: 'question' }, [], [])
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const out = await $.prompt.submit(submit('what do you make of this? <pasted_content id="1">\n1. add a page\n2. add a form\n3. add tests\n</pasted_content>'))
+  expect((out as { context?: readonly string[] }).context ?? []).toEqual([])
 })

@@ -1,6 +1,6 @@
 {
   "name": "model-router",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Picks the model, effort and delegation for each message to keep costs down without losing quality",
   "types": "./types/index.d.ts",
   "userConfig": {
@@ -12,15 +12,15 @@
     },
     "switchContextTokens": {
       "type": "number",
-      "title": "Context size that blocks switching to a cheaper model",
-      "description": "Above this many context tokens, the router keeps the current model instead of downgrading: the new model would re-read the whole chat without the cache, which costs more than a few cheaper steps save. Pick the model at the start of a chat instead.",
+      "title": "Context size above which a cheaper model must pay for itself",
+      "description": "Above this many context tokens, the router suggests a cheaper model only when it saves at least a quarter of the turn's cost after re-reading the whole chat without the cache. Below it, any model may be suggested.",
       "default": 20000
     },
     "useClassifier": {
       "type": "boolean",
       "title": "Use a Haiku classifier when heuristics are unsure",
       "default": true,
-      "description": "When the keyword heuristics cannot tell how hard a message is, ask Haiku to classify it (one small, cheap call)."
+      "description": "When the keyword heuristics cannot tell how hard a message is, ask Haiku (one small, cheap call). It sees your message and the end of the reply it answers."
     },
     "judgeReactions": {
       "type": "boolean",
@@ -45,6 +45,12 @@
       "title": "Failed attempts before moving up a model",
       "default": 2,
       "description": "How many times you report that a fix failed before the router moves up one model and raises effort."
+    },
+    "longChatTokens": {
+      "type": "number",
+      "title": "Context size that counts as a long chat",
+      "default": 300000,
+      "description": "Above this many tokens, the router tells you what re-reading the chat costs on each message, once and again each time it grows by 200k. 0 turns it off."
     }
   },
   "license": "MIT"
