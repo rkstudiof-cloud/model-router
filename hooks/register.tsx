@@ -92,8 +92,8 @@ const compacted = atom({ plugin: 'model-router', key: 'compacted' } as const, nu
 // The full id of the model that answered last, for prices.
 const answering = atom({ plugin: 'model-router', key: 'answering' } as const, null as string | null)
 
-// -2: the totals under -1 were priced with the wrong table and lost writes between sessions.
-const LIFETIME = 'lifetime-stats-2'
+// -3: totals under -2 took credit for helper agents Claude ran on cheaper models by itself.
+const LIFETIME = 'lifetime-stats-3'
 const LOG = 'decision-log-1'
 const PRICES = 'price-scales-1'
 const LOG_MAX = 300
@@ -669,14 +669,14 @@ export const register: Register = (on, options) => {
           await change($, PRICES, prev => ({ ...(typeof prev === 'object' && prev !== null ? prev : {}), [model]: priceScales()[model] }))
         }
         const actual = tierOf(res.usage.model)
-        const base = await read($, sessionModel)
         const steps = { haiku: 0, sonnet: 0, opus: 0, other: 0 }
         steps[actual] = 1
         await bumpStats($, {
           steps,
           estUsd: estUsd(res.usage.model, res.usage),
-          // A subagent's calls are counted at the session model's price too: that is what it would have cost inline.
-          baselineUsd: estUsd(!base || tierOf(base) === actual ? res.usage.model : base, res.usage),
+          // Only a call the router itself moved can have saved anything: at the price of the model it was moved from.
+          // A helper on a cheaper model, or a model you picked, was not the router's doing.
+          baselineUsd: estUsd(target?.model === undefined ? res.usage.model : e.model, res.usage),
         })
         if (e.agentId === undefined) {
           const u = res.usage

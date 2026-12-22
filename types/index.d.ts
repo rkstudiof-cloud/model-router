@@ -35,7 +35,7 @@ export type RouterStats = {
   steps: TierTally
   /** Estimated dollars spent on the models the router picked. */
   estUsd: number
-  /** Estimated dollars the same tokens would have cost on the session's own model. */
+  /** The same, with each call the router moved priced on the model it was moved from. */
   baselineUsd: number
   classifierCalls: number
   escalations: number

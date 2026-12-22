@@ -1,6 +1,6 @@
 {
   "name": "model-router",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "Shows what long chats cost and compacts them when you say so. Can also suggest a model for each message.",
   "types": "./types/index.d.ts",
   "userConfig": {
