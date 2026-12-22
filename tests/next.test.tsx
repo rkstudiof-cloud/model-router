@@ -202,6 +202,8 @@ test('a trial asks first, and its result is filed under the kind of work', { opt
   expect(w.asked?.[0]).toMatch(/suggests Sonnet.*a trial: is Sonnet good enough for "summarise or decide"\? 0 results so far/)
   await step($, 't1', 0, OPUS)
   expect(steps[0]?.model).toBe('sonnet')
+  // A trial is one message's business: there is no "always" to it.
+  expect(w.options?.[0]).toEqual(['Switch to Sonnet', 'Stay on Opus'])
   await $.tool.call({ tool: 'Bash', command: 'npm test' } as never)
   await finish($, 't1', 'Done.')
   expect(w.disk?.['quality-signals-2']).toEqual([
@@ -418,4 +420,29 @@ test('connectors and skills are counted by name once a turn', async ($, on) => {
   await finish($, 't1', 'Done.')
   expect(w.disk?.['used-1']).toEqual({ since: NOW, names: { 'connector docs': { n: 2, last: NOW }, 'skill dataviz': { n: 2, last: NOW } } })
   expect(JSON.stringify(w.disk)).not.toMatch(/secret/)
+})
+
+test('Fable is still suggested while a limit goes fast, and waits, saying so, when one is nearly gone', { options: { ...ON, maxTier: 'fable' } }, async ($, on) => {
+  const HARDEST = 'design the architecture for a multi-tenant billing system, and fix the race condition in the job queue'
+  const w: World = { model: OPUS, contextTokens: 2000, answer: 'stay', now: NOW, limits: [{ kind: 'seven_day', percentUsed: 62, resetsAt: iso(NOW + 4 * DAY) }] }
+  world(on, w, [], [])
+  await $.session.start(START)
+  await $.prompt.submit(submit(HARDEST))
+  expect(w.asked?.[0]).toMatch(/suggests Fable at high effort/)
+  await command($, 'auto')
+  w.limits = [{ kind: 'seven_day', percentUsed: 93, resetsAt: iso(NOW + DAY) }]
+  await $.prompt.submit(submit(HARDEST))
+  expect(w.asked?.length).toBe(1)
+  expect((await command($, 'log')).text).toMatch(/Fable waits until your weekly limit resets/)
+})
+
+test('moving up is told as what it costs, not as a saving below zero', { options: { ...ON, maxTier: 'fable' } }, async ($, on) => {
+  const w: World = { model: OPUS, contextTokens: 2000, answers: 'claude-fable-5-2' }
+  world(on, w, [], [])
+  await $.session.start(START)
+  await $.prompt.submit(submit('design the architecture for a multi-tenant billing system, and fix the race condition in the job queue'))
+  await step($, 't1', 0, OPUS)
+  const said = (await command($, 'stats')).text ?? ''
+  expect(said).toMatch(/extra for switching up: \$0\.00/)
+  expect(said).not.toMatch(/\$-/)
 })

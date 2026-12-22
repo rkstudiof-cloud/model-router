@@ -117,7 +117,7 @@ export function postText(r: Results, now: number, headline?: Headline['id']): st
   const lead = {
     saved: `model-router saved me about ${h.figure} on Claude Code ${period(days)}.`,
     spared: `${h.figure} tokens Claude never had to re-read, ${period(days)}, thanks to model-router.`,
-    calls: `${h.figure} Claude Code calls ${period(days)}, watched over by model-router.`,
+    calls: `${h.figure} ${h.says}, watched over by model-router.`,
   }[h.id]
   const who = personaOf(r.steps)
   return `${lead} Apparently I'm a ${who.name}: ${who.line.charAt(0).toLowerCase()}${who.line.slice(1)}\n\nMost of what a long AI chat costs is re-reading it on every message. This free, open-source plugin for Claude Code shows that cost, and compacts the chat when I say so.\n\nTry it: ${REPO}\n\n#ModelRouter #ClaudeCode`

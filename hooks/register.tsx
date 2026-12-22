@@ -729,8 +729,8 @@ export const register: Register = (on, options) => {
     const evidence = ((await $.store.get(FEEDBACK).catch(() => undefined)) as Feedback[] | undefined) ?? []
     if (cfg.judgeReactions) d = raiseIfTroubled(d, troubledKinds(evidence))
     if (cfg.tryCheaper) d = applyProof(d, evidence)
-    // Near a plan limit Fable is not worth suggesting: it writes at twice the price of Opus.
-    if (level !== 'ok' && d.tier === 'fable' && (d.source === 'heuristic' || d.source === 'classifier')) d = { ...d, tier: 'opus' }
+    // With a plan limit nearly gone Fable is not worth suggesting: it writes at twice the price of Opus.
+    if (level === 'tight' && d.tier === 'fable' && (d.source === 'heuristic' || d.source === 'classifier')) d = { ...d, tier: 'opus', reason: `${d.reason} (Fable waits until your ${limit?.name ?? 'limit'} resets)` }
 
     // Before any reply is seen (new session, reload) nothing is "running" yet: treat the model the person
     // selected as the one holding the cache, so a first message cannot drop a long chat to a cheaper model.
@@ -771,7 +771,7 @@ export const register: Register = (on, options) => {
             : ''
         answer = await $.ui.ask(`Model router suggests ${LABEL[d.tier]} at ${d.effort} effort for this message (${d.reason}).${cost} Switch?`, {
           header: 'Model',
-          options: [yes, no, everyTime],
+          options: d.source === 'trial' ? [yes, no] : [yes, no, everyTime],
         })
         if (answer === everyTime) {
           await update($, alwaysSwitch, () => true, { lasts: 'transcript' })

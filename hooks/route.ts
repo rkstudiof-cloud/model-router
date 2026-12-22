@@ -844,7 +844,7 @@ export function formatStats(s: RouterStats, title: string, suggests: boolean): s
   ]
   if (suggests) {
     lines.push(
-      `  on your session model: ${money(s.baselineUsd)}   saved by switching: ${money(saved)} (${pct}%)`,
+      `  on your session model: ${money(s.baselineUsd)}   ${saved < 0 ? `extra for switching up: ${money(-saved)}` : `saved by switching: ${money(saved)} (${pct}%)`}`,
       `  classifier calls: ${s.classifierCalls}   escalations: ${s.escalations}   held switches: ${s.heldSwitches}   overrides: ${s.overrides}`,
     )
   }

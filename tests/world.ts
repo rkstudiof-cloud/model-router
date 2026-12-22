@@ -2,7 +2,7 @@ import { mock } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On, SessionContextUsage, TurnStepInput } from 'claude-code'
 
-export type World = { model: string; contextTokens: number; classify?: string; classifyThrows?: boolean; answer?: 'switch' | 'stay' | 'always' | 'dismiss'; asked?: string[]; judge?: string; judgeThrows?: boolean; judged?: string[]; sized?: string[]; toasts?: string[]; compact?: 0 | 1 | 2; commands?: string[]; commandFails?: boolean; cacheRead?: number; spent?: number; callCost?: number; disk?: Record<string, unknown>; diskFails?: boolean; ttl?: '5m' | '1h'; answers?: string; limits?: { kind: string; percentUsed: number; resetsAt?: string }[]; separate?: string; compactAnswer?: RegExp; notes?: string[]; tools?: { name: string; input: unknown }[]; bash?: { stdout: string; stderr?: string; isError?: boolean; text?: string }; ran?: string[][]; files?: Record<string, string>; opened?: string[]; breakdown?: SessionContextUsage['breakdown']; now?: number }
+export type World = { model: string; contextTokens: number; classify?: string; classifyThrows?: boolean; answer?: 'switch' | 'stay' | 'always' | 'dismiss'; asked?: string[]; judge?: string; judgeThrows?: boolean; judged?: string[]; sized?: string[]; toasts?: string[]; compact?: 0 | 1 | 2; commands?: string[]; commandFails?: boolean; cacheRead?: number; spent?: number; callCost?: number; disk?: Record<string, unknown>; diskFails?: boolean; ttl?: '5m' | '1h'; answers?: string; limits?: { kind: string; percentUsed: number; resetsAt?: string }[]; separate?: string; compactAnswer?: RegExp; notes?: string[]; tools?: { name: string; input: unknown }[]; bash?: { stdout: string; stderr?: string; isError?: boolean; text?: string }; ran?: string[][]; files?: Record<string, string>; opened?: string[]; breakdown?: SessionContextUsage['breakdown']; options?: string[][]; now?: number }
 
 // The engine beneath the plugin: each hook answers a call the mod makes on `$`.
 export function world(on: On, w: World, steps: TurnStepInput[], statuses: string[]) {
@@ -66,6 +66,7 @@ export function world(on: On, w: World, steps: TurnStepInput[], statuses: string
       return { result: { questions: [q], answers: { [q.question]: [q.options[0], q.options.find(o => /^Always/.test(o.label)) ?? q.options.at(-1), q.options.at(-1)][w.compact]!.label } } }
     }
     ;(w.asked ??= []).push(q.question)
+    ;(w.options ??= []).push(q.options.map(o => o.label))
     if (w.answer === 'dismiss') return { deny: 'dismissed' }
     const label = q.options[w.answer === 'stay' ? 1 : w.answer === 'always' ? 2 : 0]!.label
     return { result: { questions: [q], answers: { [q.question]: label } } }

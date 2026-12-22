@@ -37,6 +37,8 @@ export function readSetup(b: Breakdown, used: Used | undefined, now: number): Se
         : c.id === 'skills' && b.skills
           ? `${b.skills.includedSkills} skills listed`
           : undefined
+    // Too small to matter: counted, not listed.
+    if (c.tokens < 500) continue
     items.push({ name: c.name, tokens: c.tokens, ...(note ? { note } : {}) })
   }
   items.sort((x, y) => y.tokens - x.tokens)
