@@ -6,23 +6,25 @@ import type {
   Delegation,
   Effort,
   Forced,
+  Lifetime,
   RouterStats,
   ModelTier,
 } from '../types'
 
-export const TIERS: readonly ModelTier[] = ['haiku', 'sonnet', 'opus']
+export const TIERS: readonly ModelTier[] = ['haiku', 'sonnet', 'opus', 'fable']
 export const rank = (t: ModelTier): number => TIERS.indexOf(t)
 export const maxOf = (a: ModelTier, b: ModelTier): ModelTier => (rank(a) >= rank(b) ? a : b)
 export const minOf = (a: ModelTier, b: ModelTier): ModelTier => (rank(a) <= rank(b) ? a : b)
-export const bump = (t: ModelTier): ModelTier => TIERS[Math.min(rank(t) + 1, 2)] ?? 'opus'
+export const bump = (t: ModelTier): ModelTier => TIERS[Math.min(rank(t) + 1, TIERS.length - 1)] ?? 'fable'
 
-export const LABEL: Record<ModelTier, string> = { haiku: 'Haiku', sonnet: 'Sonnet', opus: 'Opus' }
+export const LABEL: Record<ModelTier, string> = { haiku: 'Haiku', sonnet: 'Sonnet', opus: 'Opus', fable: 'Fable' }
 
 export function tierOf(model: string | null | undefined): ModelTier | 'other' {
   if (!model) return 'other'
   if (/opus/i.test(model)) return 'opus'
   if (/sonnet/i.test(model)) return 'sonnet'
   if (/haiku/i.test(model)) return 'haiku'
+  if (/fable/i.test(model)) return 'fable'
   return 'other'
 }
 
@@ -71,7 +73,7 @@ export type Override = { tier?: ModelTier; effort?: Effort }
 export function detectOverride(text: string): Override | null {
   const t = text.toLowerCase()
   const o: Override = {}
-  const named = t.match(/\b(?:use|switch to|run (?:this )?on)\s+(?:the\s+)?(haiku|sonnet|opus)\b/)
+  const named = t.match(/\b(?:use|switch to|run (?:this )?on)\s+(?:the\s+)?(haiku|sonnet|opus|fable)\b/)
   if (named?.[1] && isTier(named[1])) o.tier = named[1]
   if (/\b(?:go|be|stay|keep it) cheap\b|\bcheap mode\b|\bsave (?:credits|tokens)\b/.test(t)) {
     o.tier ??= 'haiku'
@@ -145,8 +147,8 @@ export function wilson(k: number, n: number): [number, number] {
 export const MIN_JUDGED = 20
 
 /** The kind of task in a decision's reason, without what was only true of that one message. */
-export const kindOf = (d: Pick<Decision, 'source' | 'reason'>): string | undefined =>
-  d.source === 'heuristic' || d.source === 'classifier' ? d.reason.replace(/ \((?:capped at|raised)[^)]*\)/g, '') : undefined
+export const kindOf = (d: Pick<Decision, 'source' | 'reason' | 'kind'>): string | undefined =>
+  d.kind ?? (d.source === 'heuristic' || d.source === 'classifier' ? d.reason.replace(/ \((?:capped at|raised|proven|Fable)[^)]*\)/g, '') : undefined)
 
 /**
  * Kinds of task you correct more often than your work overall, by more than chance would explain:
@@ -320,6 +322,17 @@ export type Guess = {
   confident: boolean
 }
 
+/** Two different strong signs of hard work in one message: worth the model above Opus, where that is allowed. */
+const HARDEST = 6
+/** Opus work, but not what Fable is for. */
+const SOFT = new Set(['design, UX or writing', 'summarise or decide'])
+
+function hardness(text: string): number {
+  const by = new Map<string, number>()
+  for (const r of HARD) if (!SOFT.has(r.why) && r.re.test(text)) by.set(r.why, Math.max(by.get(r.why) ?? 0, r.w))
+  return [...by.values()].reduce((n, w) => n + w, 0)
+}
+
 export function heuristic(text: string): Guess {
   const hard = score(HARD, text)
   const std = score(STANDARD, text)
@@ -335,7 +348,11 @@ export function heuristic(text: string): Guess {
   let why: string[]
   let confident = true
 
-  if (hard.w >= 3 || (hard.w >= 2 && (files >= 2 || long || std.w > 0)) || (hard.w >= 1 && files >= 3)) {
+  if (hardness(text) >= HARDEST) {
+    tier = 'fable'
+    effort = 'high'
+    why = hard.why
+  } else if (hard.w >= 3 || (hard.w >= 2 && (files >= 2 || long || std.w > 0)) || (hard.w >= 1 && files >= 3)) {
     tier = 'opus'
     effort = hard.w >= 3 ? 'high' : 'medium'
     why = hard.why
@@ -369,7 +386,7 @@ export function heuristic(text: string): Guess {
   if (SIDE.test(text)) delegate = 'split-session'
   else if (SEARCH.test(text)) delegate = 'scout'
   else if (items >= 3 && tier !== 'haiku' && hard.w === 0) delegate = 'parallel'
-  else if (tier === 'opus' && hard.why.some(w => w === 'architecture' || w.startsWith('multi-file'))) delegate = 'plan-first'
+  else if (rank(tier) >= rank('opus') && hard.why.some(w => w === 'architecture' || w.startsWith('multi-file'))) delegate = 'plan-first'
 
   if (delegate === 'scout') why = [...why.filter(w => w !== 'no strong signal'), 'broad codebase search']
   // A pure search: the Haiku scout does the reading, so the main thread can be cheap too.
@@ -384,7 +401,7 @@ export function heuristic(text: string): Guess {
 
 // ---------------------------------------------------------------- classifier
 
-export const TASKS = ['routine', 'question', 'normal', 'hard', 'writing', 'search', 'several'] as const
+export const TASKS = ['routine', 'question', 'normal', 'hard', 'hardest', 'writing', 'search', 'several'] as const
 export type Task = (typeof TASKS)[number]
 
 // Two in three of this user's messages only approve something ("yes, start phase 0"), so the
@@ -396,6 +413,7 @@ export const TASK_SYSTEM = [
   '- question: a quick question or a status check that needs little work.',
   '- normal: ordinary building or fixing: a feature, a bug fix, resolving a conflict or failing check, testing something in an app, data changes, working through a list of tickets.',
   '- hard: architecture, a new system or phase of a large project, tricky debugging, security, migrations.',
+  '- hardest: only when the work is hard and also very large, or has already beaten several attempts: designing a whole new system, rebuilding the core of a product, a bug that repeated fixes have not solved.',
   '- writing: design, UX, copy, scripts, emails, specs, plans, a summary, or advice on what to do.',
   '- search: finding things across a whole codebase.',
   '- several: three or more separate pieces of work that could run side by side.',
@@ -407,7 +425,7 @@ export function taskPrompt(answerTail: string | undefined, text: string): string
 }
 
 export function parseTask(reply: string | undefined): Task | undefined {
-  const m = reply?.toLowerCase().match(/\b(routine|question|normal|hard|writing|search|several)\b/)
+  const m = reply?.toLowerCase().match(/\b(routine|question|normal|hardest|hard|writing|search|several)\b/)
   return m ? (m[1] as Task) : undefined
 }
 
@@ -423,6 +441,8 @@ export function fromClassifier(label: string | undefined, fallback: Guess): Gues
       return { tier: 'sonnet', effort: 'medium', delegate: 'inline', reason: 'classifier: standard task', confident: true }
     case 'hard':
       return { tier: 'opus', effort: 'high', delegate: 'inline', reason: 'classifier: hard task', confident: true }
+    case 'hardest':
+      return { tier: 'fable', effort: 'high', delegate: 'inline', reason: 'classifier: hardest task', confident: true }
     case 'search':
       return { tier: 'haiku', effort: 'low', delegate: 'scout', reason: 'classifier: codebase search', confident: true }
     case 'several':
@@ -466,7 +486,7 @@ export function decide(input: DecideInput): DecideOutput {
 
   const override = detectOverride(text)
   if (override) {
-    const tier = override.tier ?? guess.tier
+    const tier = override.tier ?? minOf(guess.tier, maxTier)
     return {
       decision: {
         tier,
@@ -483,7 +503,7 @@ export function decide(input: DecideInput): DecideOutput {
 
   if (isFollowUp(text) && last) {
     return {
-      decision: { ...last, delegate: 'inline', source: 'follow-up', reason: `follow-up, same as before (${last.reason})`, held: undefined },
+      decision: { ...last, delegate: 'inline', source: 'follow-up', reason: `follow-up, same as before (${last.reason})`, held: undefined, kind: undefined },
       failStreak: input.failStreak,
       needsClassifier: false,
       guess,
@@ -493,7 +513,8 @@ export function decide(input: DecideInput): DecideOutput {
   if (isFailureReport(text) && last) {
     const streak = input.failStreak + 1
     if (streak >= escalateAfter) {
-      const tier = minOf(bump(maxOf(last.tier, guess.tier)), maxOf(maxTier, last.tier))
+      // One step up from what was tried: a guess never skips a model to reach Fable.
+      const tier = minOf(maxOf(bump(last.tier), minOf(guess.tier, 'opus')), maxOf(maxTier, last.tier))
       return {
         decision: { tier, effort: 'high', delegate: 'inline', reason: `escalated after ${streak} failed attempts`, source: 'escalation' },
         failStreak: streak,
@@ -503,7 +524,7 @@ export function decide(input: DecideInput): DecideOutput {
     }
     // Mid-fix: never drop below the model already working on it.
     return {
-      decision: { tier: maxOf(last.tier, guess.tier), effort: last.effort === 'low' ? 'medium' : last.effort, delegate: 'inline', reason: 'retrying a fix on the same model', source: 'heuristic' },
+      decision: { tier: maxOf(last.tier, minOf(guess.tier, maxTier)), effort: last.effort === 'low' ? 'medium' : last.effort, delegate: 'inline', reason: 'retrying a fix on the same model', source: 'heuristic' },
       failStreak: streak,
       needsClassifier: false,
       guess,
@@ -516,7 +537,7 @@ export function decide(input: DecideInput): DecideOutput {
       tier,
       effort: guess.effort,
       delegate: guess.delegate,
-      reason: guess.reason + (tier !== guess.tier ? ` (capped at ${LABEL[maxTier]})` : ''),
+      reason: guess.reason + (tier !== guess.tier && guess.tier !== 'fable' ? ` (capped at ${LABEL[maxTier]})` : ''),
       source: guess.confident ? 'heuristic' : 'default',
     },
     failStreak: 0,
@@ -562,6 +583,9 @@ const MIN_SHARE = 0.25
 export function guardSwitch(d: Decision, running: ModelTier | null, contextTokens: number, limit: number, ttl: CacheTtl = '1h'): Decision {
   if (!running || d.tier === running || contextTokens < limit) return d
   if (d.source === 'forced' || d.source === 'override' || d.source === 'escalation') return d
+  // Fable costs the same to re-read as Opus and twice as much to write: worth it from the start of a chat,
+  // not for moving a long one. Fixes that keep failing are the exception, above.
+  if (d.tier === 'fable') return guardSwitch({ ...d, tier: 'opus', reason: `${d.reason} (Fable only at the start of a chat)` }, running, contextTokens, limit, ttl)
   if (rank(d.tier) > rank(running)) return d
   if (turnSaving(running, d.tier, contextTokens, d.effort, ttl).share >= MIN_SHARE) return d
   const k = Math.round(contextTokens / 1000)
@@ -596,6 +620,20 @@ export function compactCost(model: string, contextTokens: number, ttl: CacheTtl 
 export function compactedCallSaving(model: string, tokens: number, dropped: number, autoCompactAt: number): number {
   return tokens + dropped >= autoCompactAt ? 0 : (dropped * priceOf(model, tokens + dropped).read) / 1e6
 }
+
+/** Asks whether a message starts a job of its own. */
+export const SEPARATE_SYSTEM = [
+  "You see the end of an assistant's previous reply and the person's new message in the same chat. Answer with one word: same or separate.",
+  '- same: approves, corrects, asks about, continues or builds on the work in this chat, or needs what was said here to make sense.',
+  '- separate: starts a new job. Someone who has not read this chat could do it from the message alone, and it does not touch the work the previous reply is about.',
+  'If you are unsure, answer same.',
+].join('\n')
+
+export const parseSeparate = (reply: string | undefined): boolean => /^\W*separate\b/i.test(reply ?? '')
+
+/** What Claude is told when the person sends a task to a chat of its own. */
+export const FRESH_NOTE =
+  '[model-router] The person chose to do this task in a new chat, to keep it out of this long one. Do not start the work here. If you have a tool that starts a new session, use it now with a brief that stands on its own: their request in their own words, the folder and branch, the files and decisions from this chat that matter for it, and what done looks like. If you have no such tool, write that brief in one code block and tell them to run /clear and paste it; this chat stays available with /resume.'
 
 export const COMPACT_KEEP =
   'Keep every open task, decision and its reason, file path, branch, pull request and issue number, what was checked and how, and any question still waiting for my answer.'
@@ -720,9 +758,15 @@ function usd(p: Price, u: Usage): number {
 
 export const estUsd = (model: string, u: Usage): number => usd(priceOf(model, promptOf(u)), u)
 
+/** The same call had the chat stayed on one model: the `had` tokens it already held come from the cache, not into it. */
+export function asIfStayed(u: Usage, had: number): Usage {
+  const back = Math.min(had, u.cache_creation_input_tokens)
+  return { ...u, cache_creation_input_tokens: u.cache_creation_input_tokens - back, cache_read_input_tokens: u.cache_read_input_tokens + back, ephemeral_1h_input_tokens: Math.max(0, (u.ephemeral_1h_input_tokens ?? 0) - back) }
+}
+
 export const EMPTY_STATS: RouterStats = {
   turns: 0,
-  steps: { haiku: 0, sonnet: 0, opus: 0, other: 0 },
+  steps: { haiku: 0, sonnet: 0, opus: 0, fable: 0, other: 0 },
   estUsd: 0,
   baselineUsd: 0,
   classifierCalls: 0,
@@ -735,13 +779,14 @@ export const EMPTY_STATS: RouterStats = {
 }
 
 export function addStats(a: RouterStats, b: Partial<RouterStats>): RouterStats {
-  const steps = b.steps ?? { haiku: 0, sonnet: 0, opus: 0, other: 0 }
+  const steps = b.steps ?? { haiku: 0, sonnet: 0, opus: 0, fable: 0, other: 0 }
   return {
     turns: a.turns + (b.turns ?? 0),
     steps: {
       haiku: a.steps.haiku + steps.haiku,
       sonnet: a.steps.sonnet + steps.sonnet,
       opus: a.steps.opus + steps.opus,
+      fable: (a.steps.fable ?? 0) + (steps.fable ?? 0),
       other: a.steps.other + steps.other,
     },
     estUsd: a.estUsd + (b.estUsd ?? 0),
@@ -754,8 +799,25 @@ export function addStats(a: RouterStats, b: Partial<RouterStats>): RouterStats {
     compactions: (a.compactions ?? 0) + (b.compactions ?? 0),
     offers: (a.offers ?? 0) + (b.offers ?? 0),
     chatSavedUsd: (a.chatSavedUsd ?? 0) + (b.chatSavedUsd ?? 0),
+    sparedTokens: (a.sparedTokens ?? 0) + (b.sparedTokens ?? 0),
+    freshStarts: (a.freshStarts ?? 0) + (b.freshStarts ?? 0),
+    checksPassed: (a.checksPassed ?? 0) + (b.checksPassed ?? 0),
+    checksFailed: (a.checksFailed ?? 0) + (b.checksFailed ?? 0),
     ...(a.since !== undefined || b.since !== undefined ? { since: a.since ?? b.since } : {}),
   }
+}
+
+const KEEP_DAYS = 60
+
+/** Adds to the totals and to the day's own, keeping the last 60 days. */
+export function addLifetimeStats(prev: Lifetime, delta: Partial<RouterStats>, now: number): Lifetime {
+  const key = new Date(now).toISOString().slice(0, 10)
+  const day = prev.days?.[key] ?? { usd: 0, calls: 0, saved: 0 }
+  const calls = delta.steps ? delta.steps.haiku + delta.steps.sonnet + delta.steps.opus + (delta.steps.fable ?? 0) + delta.steps.other : 0
+  const saved = (delta.baselineUsd ?? 0) - (delta.estUsd ?? 0) + (delta.chatSavedUsd ?? 0)
+  const days = { ...prev.days, [key]: { usd: day.usd + (delta.estUsd ?? 0), calls: day.calls + calls, saved: day.saved + saved } }
+  const kept = Object.fromEntries(Object.entries(days).sort(([a], [b]) => (a < b ? -1 : 1)).slice(-KEEP_DAYS))
+  return { ...addStats(prev, delta), days: kept }
 }
 
 /**
@@ -776,9 +838,9 @@ export function formatStats(s: RouterStats, title: string, suggests: boolean): s
   const chat = s.chatSavedUsd ?? 0
   const lines = [
     title,
-    `  turns: ${s.turns}   model calls: Haiku ${s.steps.haiku} · Sonnet ${s.steps.sonnet} · Opus ${s.steps.opus}${s.steps.other ? ` · other ${s.steps.other}` : ''}`,
+    `  turns: ${s.turns}   model calls: Haiku ${s.steps.haiku} · Sonnet ${s.steps.sonnet} · Opus ${s.steps.opus}${s.steps.fable ? ` · Fable ${s.steps.fable}` : ''}${s.steps.other ? ` · other ${s.steps.other}` : ''}`,
     `  estimated cost: ${money(s.estUsd)}`,
-    `  long chats: offered to compact ${s.offers ?? 0}   compacted ${s.compactions ?? 0}   ${chat < 0 ? `not yet paid back: ${money(-chat)}` : `saved: ${money(chat)}`}`,
+    `  long chats: offered to compact ${s.offers ?? 0}   compacted ${s.compactions ?? 0}${s.freshStarts ? `   new tasks moved out ${s.freshStarts}` : ''}   ${chat < 0 ? `not yet paid back: ${money(-chat)}` : `saved: ${money(chat)}`}`,
   ]
   if (suggests) {
     lines.push(
@@ -800,9 +862,10 @@ export function formatReport(s: RouterStats, f: readonly Feedback[], settings: R
       turns: s.turns,
       modelCalls: s.steps,
       estimatedUsd: Number(s.estUsd.toFixed(2)),
-      longChats: { offered: s.offers ?? 0, compacted: s.compactions ?? 0, savedUsd: Number((s.chatSavedUsd ?? 0).toFixed(2)) },
+      longChats: { offered: s.offers ?? 0, compacted: s.compactions ?? 0, freshStarts: s.freshStarts ?? 0, savedUsd: Number((s.chatSavedUsd ?? 0).toFixed(2)) },
       switches: { accepted: count('switch-accepted'), declined: count('switch-declined') },
       replies: { accepted: count('accepted'), corrected: count('correction'), doubted: count('doubt') },
+      testRuns: { passed: s.checksPassed ?? 0, failed: s.checksFailed ?? 0 },
       settings,
     },
     null,

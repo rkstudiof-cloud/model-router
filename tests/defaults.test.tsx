@@ -311,7 +311,7 @@ test('a maxTier that names no model turns suggestions off and says so', { option
   await $.session.start(START)
   await $.prompt.submit(submit('rename foo to bar'))
   expect(w.asked ?? []).toEqual([])
-  expect(w.toasts?.[0]).toMatch(/maxTier.*gpt.*haiku, sonnet or opus/)
+  expect(w.toasts?.[0]).toMatch(/maxTier.*gpt.*haiku, sonnet, opus or fable/)
 })
 
 test('a message from Slack or Telegram is never held up by a question', async ($, on) => {
