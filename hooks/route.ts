@@ -55,9 +55,12 @@ const AUTOMATED: readonly string[] = [
   'observer',
   'observer-activity',
   'auto-continuation',
+  // Written in Slack or Telegram: a question asked here would wait for someone who is not here.
+  'channel',
+  'slack-ping',
 ]
 
-/** True for a prompt nobody typed: a notification, a schedule, another session, a plugin. */
+/** True for a prompt nobody typed in this session: a notification, a schedule, another session, a channel, a plugin. */
 export const isAutomated = (origin: { kind: string; asUser?: boolean } | undefined): boolean =>
   origin !== undefined && (AUTOMATED.includes(origin.kind) || (origin.kind === 'plugin' && origin.asUser !== true))
 
@@ -529,20 +532,21 @@ export function decide(input: DecideInput): DecideOutput {
 export const TURN_STEPS: Record<Effort, number> = { low: 5, medium: 11, high: 11 }
 const STEP_OUTPUT = 750
 
-/** Claude Code keeps the main chat's cache for an hour, and an hour's write costs 2x input. */
-const CACHE_WRITE = 2
+/** What writing to the cache costs against plain input. It lives an hour on a plan, often five minutes on an API key. */
+export type CacheTtl = '5m' | '1h'
+const CACHE_WRITE: Record<CacheTtl, number> = { '5m': 1.25, '1h': 2 }
 
 /**
  * Dollars one turn saves by moving a chat of `contextTokens` from one model to another; negative
  * when moving costs more. The new model has none of the chat in its cache, so its first call
  * writes all of it, while staying re-reads it cheaply on every call.
  */
-export function turnSaving(from: ModelTier, to: ModelTier, contextTokens: number, effort: Effort): { usd: number; share: number } {
+export function turnSaving(from: ModelTier, to: ModelTier, contextTokens: number, effort: Effort, ttl: CacheTtl = '1h'): { usd: number; share: number } {
   const n = TURN_STEPS[effort]
   const a = priceOf(from, contextTokens)
   const b = priceOf(to, contextTokens)
   const stay = (n * (contextTokens * a.read + STEP_OUTPUT * a.output)) / 1e6
-  const move = (contextTokens * (b.input * CACHE_WRITE + (n - 1) * b.read) + n * STEP_OUTPUT * b.output) / 1e6
+  const move = (contextTokens * (b.input * CACHE_WRITE[ttl] + (n - 1) * b.read) + n * STEP_OUTPUT * b.output) / 1e6
   return { usd: stay - move, share: (stay - move) / stay }
 }
 
@@ -555,11 +559,11 @@ const MIN_SHARE = 0.25
  * at current prices Haiku does up to about 100k tokens, Sonnet never. Upgrades always pass: a
  * hard task is worth the re-read.
  */
-export function guardSwitch(d: Decision, running: ModelTier | null, contextTokens: number, limit: number): Decision {
+export function guardSwitch(d: Decision, running: ModelTier | null, contextTokens: number, limit: number, ttl: CacheTtl = '1h'): Decision {
   if (!running || d.tier === running || contextTokens < limit) return d
   if (d.source === 'forced' || d.source === 'override' || d.source === 'escalation') return d
   if (rank(d.tier) > rank(running)) return d
-  if (turnSaving(running, d.tier, contextTokens, d.effort).share >= MIN_SHARE) return d
+  if (turnSaving(running, d.tier, contextTokens, d.effort, ttl).share >= MIN_SHARE) return d
   const k = Math.round(contextTokens / 1000)
   return { ...d, tier: running, held: `kept ${LABEL[running]}: a switch to ${LABEL[d.tier]} would re-read ~${k}k tokens uncached` }
 }
@@ -576,14 +580,28 @@ export function chatCost(model: string, contextTokens: number): { call: number; 
 export const COMPACTED = 58_000
 const SUMMARY_OUTPUT = 8_000
 
-/** One compaction: read the chat from cache, write the summary, and cache the short chat. */
-export function compactCost(model: string, contextTokens: number): number {
+/**
+ * One compaction: read the chat, write the summary, and cache the short chat. It runs on the
+ * session's own model: when another model has been answering, that one has no cache to read from.
+ */
+export function compactCost(model: string, contextTokens: number, ttl: CacheTtl = '1h', isCached = true): number {
   const p = priceOf(model, contextTokens)
-  return (contextTokens * p.read + SUMMARY_OUTPUT * p.output + COMPACTED * p.input * CACHE_WRITE) / 1e6
+  return (contextTokens * (isCached ? p.read : p.input) + SUMMARY_OUTPUT * p.output + COMPACTED * p.input * CACHE_WRITE[ttl]) / 1e6
+}
+
+/**
+ * What one call saves in a chat the router compacted, against the same call with the dropped
+ * tokens still there. Nothing once the chat would have reached the engine's own compaction.
+ */
+export function compactedCallSaving(model: string, tokens: number, dropped: number, autoCompactAt: number): number {
+  return tokens + dropped >= autoCompactAt ? 0 : (dropped * priceOf(model, tokens + dropped).read) / 1e6
 }
 
 export const COMPACT_KEEP =
   'Keep every open task, decision and its reason, file path, branch, pull request and issue number, what was checked and how, and any question still waiting for my answer.'
+
+/** The least a long-chat limit can be: well above what a compaction leaves, or it would not pay. */
+export const MIN_LONG_CHAT = 100_000
 
 /** After a notice, stay quiet until the chat has grown by this much more. */
 export const LONG_CHAT_STEP = 200_000
@@ -619,8 +637,54 @@ function versionOf(model: string): number | null {
   return m ? Number(m[1]) + Number(m[2] ?? 0) / 10 : null
 }
 
-/** An id without a version is priced as the newest model of its family. */
+/**
+ * How far the engine's own prices are from the table below, by model. The engine knows new prices
+ * with each release, and the rates an organization has agreed (its managed `modelPricing`).
+ */
+const scales = new Map<string, number>()
+const seen = new Map<string, number[]>()
+const SAMPLES = 20
+
+export const priceScales = (): Record<string, number> => Object.fromEntries(scales)
+
+export function loadPriceScales(stored: unknown): void {
+  scales.clear()
+  seen.clear()
+  if (typeof stored !== 'object' || stored === null) return
+  for (const [model, k] of Object.entries(stored)) if (typeof k === 'number' && k > 0.02 && k < 50) scales.set(model, k)
+}
+
+/**
+ * Learns from one call: what the engine's running cost rose by, against the table's price for the
+ * same tokens. Anything else that finished meanwhile (a subagent, a Haiku call) only adds to that
+ * rise, so the lowest of the recent readings is the call's own price. True when the scale moved.
+ */
+export function learnPrice(model: string, u: Usage, engineUsd: number): boolean {
+  const table = usd(tablePrice(model, promptOf(u)), u)
+  if (!(table > 0) || !(engineUsd > 0)) return false
+  const k = engineUsd / table
+  if (k < 0.02 || k > 50) return false
+  const list = [...(seen.get(model) ?? []), k].slice(-SAMPLES)
+  seen.set(model, list)
+  if (list.length < 3) return false
+  const scale = Math.min(...list)
+  if (Math.abs(scale / (scales.get(model) ?? 1) - 1) < 0.03) return false
+  scales.set(model, scale)
+  return true
+}
+
+/** The table's price, corrected by what the engine charges for that model. */
 export function priceOf(model: string, promptTokens = 0): Price {
+  const p = tablePrice(model, promptTokens)
+  // An alias ("opus") takes the correction of the newest model of its family seen so far.
+  const family = tierOf(model)
+  const id = scales.has(model) || versionOf(model) !== null ? model : [...scales.keys()].filter(m => tierOf(m) === family).sort((a, b) => (versionOf(b) ?? 0) - (versionOf(a) ?? 0))[0]
+  const k = (id === undefined ? undefined : scales.get(id)) ?? 1
+  return k === 1 ? p : { input: p.input * k, output: p.output * k, read: p.read * k }
+}
+
+/** List prices. An id without a version is priced as the newest model of its family. */
+function tablePrice(model: string, promptTokens = 0): Price {
   const v = versionOf(model) ?? Infinity
   if (/fable|mythos/i.test(model)) return v >= 5.2 ? price(8, 40, 0.2) : v >= 5.1 ? price(10, 50, 0.25) : price(10, 50, 1)
   if (/haiku/i.test(model)) {
@@ -640,8 +704,9 @@ export type Usage = {
   ephemeral_1h_input_tokens?: number
 }
 
-export function estUsd(model: string, u: Usage): number {
-  const p = priceOf(model, u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens)
+const promptOf = (u: Usage): number => u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens
+
+function usd(p: Price, u: Usage): number {
   const hour = Math.min(u.ephemeral_1h_input_tokens ?? 0, u.cache_creation_input_tokens)
   return (
     (u.input_tokens * p.input +
@@ -653,6 +718,8 @@ export function estUsd(model: string, u: Usage): number {
   )
 }
 
+export const estUsd = (model: string, u: Usage): number => usd(priceOf(model, promptOf(u)), u)
+
 export const EMPTY_STATS: RouterStats = {
   turns: 0,
   steps: { haiku: 0, sonnet: 0, opus: 0, other: 0 },
@@ -663,6 +730,8 @@ export const EMPTY_STATS: RouterStats = {
   heldSwitches: 0,
   overrides: 0,
   compactions: 0,
+  offers: 0,
+  chatSavedUsd: 0,
 }
 
 export function addStats(a: RouterStats, b: Partial<RouterStats>): RouterStats {
@@ -681,7 +750,11 @@ export function addStats(a: RouterStats, b: Partial<RouterStats>): RouterStats {
     escalations: a.escalations + (b.escalations ?? 0),
     heldSwitches: a.heldSwitches + (b.heldSwitches ?? 0),
     overrides: a.overrides + (b.overrides ?? 0),
-    compactions: (a.compactions ?? 0) + (b.compactions ?? 0), // totals from 0.6.0 have none
+    // Totals kept by 0.6.0 and 0.7.0 lack some of these.
+    compactions: (a.compactions ?? 0) + (b.compactions ?? 0),
+    offers: (a.offers ?? 0) + (b.offers ?? 0),
+    chatSavedUsd: (a.chatSavedUsd ?? 0) + (b.chatSavedUsd ?? 0),
+    ...(a.since !== undefined || b.since !== undefined ? { since: a.since ?? b.since } : {}),
   }
 }
 
@@ -691,17 +764,48 @@ export function addStats(a: RouterStats, b: Partial<RouterStats>): RouterStats {
  * Staying put re-reads it from cache at a small fraction of that. Choosing the model at the start of a chat is cheap;
  * switching in a long one costs more than a few cheaper steps save.
  */
-export const switchCost = (tier: ModelTier, contextTokens: number): number => (contextTokens * priceOf(tier, contextTokens).input * CACHE_WRITE) / 1_000_000
+export const switchCost = (tier: ModelTier, contextTokens: number, ttl: CacheTtl = '1h'): number =>
+  (contextTokens * priceOf(tier, contextTokens).input * CACHE_WRITE[ttl]) / 1_000_000
 
 export const money = (n: number): string => (n < 0.01 ? `$${n.toFixed(4)}` : `$${n.toFixed(2)}`)
 
-export function formatStats(s: RouterStats, title: string): string {
+/** `suggests`: whether the router suggests models here; without it there is no switching to report. */
+export function formatStats(s: RouterStats, title: string, suggests: boolean): string {
   const saved = s.baselineUsd - s.estUsd
   const pct = s.baselineUsd > 0 ? Math.round((saved / s.baselineUsd) * 100) : 0
-  return [
-    `${title}`,
+  const chat = s.chatSavedUsd ?? 0
+  const lines = [
+    title,
     `  turns: ${s.turns}   model calls: Haiku ${s.steps.haiku} · Sonnet ${s.steps.sonnet} · Opus ${s.steps.opus}${s.steps.other ? ` · other ${s.steps.other}` : ''}`,
-    `  estimated cost: ${money(s.estUsd)}   on your session model: ${money(s.baselineUsd)}   saved: ${money(saved)} (${pct}%)`,
-    `  classifier calls: ${s.classifierCalls}   escalations: ${s.escalations}   held switches: ${s.heldSwitches}   overrides: ${s.overrides}   compactions: ${s.compactions ?? 0}`,
-  ].join('\n')
+    `  estimated cost: ${money(s.estUsd)}`,
+    `  long chats: offered to compact ${s.offers ?? 0}   compacted ${s.compactions ?? 0}   ${chat < 0 ? `not yet paid back: ${money(-chat)}` : `saved: ${money(chat)}`}`,
+  ]
+  if (suggests) {
+    lines.push(
+      `  on your session model: ${money(s.baselineUsd)}   saved by switching: ${money(saved)} (${pct}%)`,
+      `  classifier calls: ${s.classifierCalls}   escalations: ${s.escalations}   held switches: ${s.heldSwitches}   overrides: ${s.overrides}`,
+    )
+  }
+  return lines.join('\n')
+}
+
+/** Totals to hand to whoever runs a trial. Counts and estimates only: no names, paths or message text. */
+export function formatReport(s: RouterStats, f: readonly Feedback[], settings: Record<string, unknown>, now: number): string {
+  const count = (signal: Signal) => f.filter(x => x.signal === signal).length
+  const day = (t: number) => new Date(t).toISOString().slice(0, 10)
+  return JSON.stringify(
+    {
+      from: s.since === undefined ? null : day(s.since),
+      to: day(now),
+      turns: s.turns,
+      modelCalls: s.steps,
+      estimatedUsd: Number(s.estUsd.toFixed(2)),
+      longChats: { offered: s.offers ?? 0, compacted: s.compactions ?? 0, savedUsd: Number((s.chatSavedUsd ?? 0).toFixed(2)) },
+      switches: { accepted: count('switch-accepted'), declined: count('switch-declined') },
+      replies: { accepted: count('accepted'), corrected: count('correction'), doubted: count('doubt') },
+      settings,
+    },
+    null,
+    2,
+  )
 }

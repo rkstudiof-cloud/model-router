@@ -43,9 +43,18 @@ export type RouterStats = {
   overrides: number
   /** Chats compacted at your word; absent in totals kept by 0.6.0. */
   compactions?: number
+  /** Times the router offered to compact a long chat. */
+  offers?: number
+  /** Estimated dollars those compactions saved, less what they cost: below zero until they pay back. */
+  chatSavedUsd?: number
+  /** When these totals began. */
+  since?: number
 }
 
-/** What you answered when a chat got long: compact it after this reply, every time, or not. */
+/** A chat the router compacted: its size before, then the tokens dropped once the next call shows them. */
+export type Compacted = { before: number; dropped?: number; autoCompactAt: number }
+
+/** What you answered when a chat got long: compact it after this reply (that turn only), every time, or not. */
 export type CompactPlan = 'no' | 'once' | 'always'
 
 /**
@@ -122,6 +131,8 @@ declare module 'claude-code' {
       context: number
       longChatTold: number
       compactPlan: CompactPlan
+      compacted: Compacted | null
+      answering: string | null
     }
   }
 }

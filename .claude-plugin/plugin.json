@@ -1,9 +1,57 @@
 {
   "name": "model-router",
-  "version": "0.7.0",
-  "description": "Picks the model, effort and delegation for each message to keep costs down without losing quality",
+  "version": "0.8.0",
+  "description": "Shows what long chats cost and compacts them when you say so. Can also suggest a model for each message.",
   "types": "./types/index.d.ts",
   "userConfig": {
+    "longChatTokens": {
+      "type": "number",
+      "title": "Context size that counts as a long chat",
+      "default": 300000,
+      "description": "Above this many tokens, the router tells you what re-reading the chat costs on each message and offers to compact it after the reply, once and again each time it grows by 200k. 0 turns it off; anything lower than 100000 counts as 100000."
+    },
+    "switchNotice": {
+      "type": "boolean",
+      "title": "Say what switching models costs",
+      "default": true,
+      "description": "When you change the model and re-reading the chat on the new one costs $0.25 or more, shows the engine's estimate."
+    },
+    "showBand": {
+      "type": "boolean",
+      "title": "Show a line above the prompt",
+      "default": true,
+      "description": "Shows a one-line band above the prompt: what a long chat costs and, with suggestions on, the model picked for your last message."
+    },
+    "offerAlwaysCompact": {
+      "type": "boolean",
+      "title": "Trial: offer to always compact",
+      "default": false,
+      "description": "Adds an answer that compacts the chat every time it gets long, without asking again in that chat."
+    },
+    "suggestModels": {
+      "type": "boolean",
+      "title": "Trial: suggest a model for each message",
+      "default": false,
+      "description": "Sizes each message with keyword rules and suggests a model and effort for it. Always asks before switching. Also reads requests such as \"use opus\" and adds the scout, builder and architect helpers."
+    },
+    "useClassifier": {
+      "type": "boolean",
+      "title": "Trial: let Haiku size unclear messages",
+      "default": false,
+      "description": "Sends your message and the end of the reply it answers to Haiku when the keyword rules are unsure. Needs suggestModels."
+    },
+    "judgeReactions": {
+      "type": "boolean",
+      "title": "Trial: learn from your reactions",
+      "default": false,
+      "description": "Sends the end of each reply and your next message to Haiku, which records accepted, correction, doubt or none. Kinds of task you often correct get more effort. Off: nothing is recorded. Needs suggestModels."
+    },
+    "keepMessageText": {
+      "type": "boolean",
+      "title": "Keep the start of each message on this computer",
+      "default": false,
+      "description": "Stores the first 60 characters of your messages with each decision, so /router log can show them. Off: no message text is stored, and text kept earlier is removed."
+    },
     "maxTier": {
       "type": "string",
       "title": "Highest model the router may pick",
@@ -16,41 +64,17 @@
       "description": "Above this many context tokens, the router suggests a cheaper model only when it saves at least a quarter of the turn's cost after re-reading the whole chat without the cache. Below it, any model may be suggested.",
       "default": 20000
     },
-    "useClassifier": {
-      "type": "boolean",
-      "title": "Use a Haiku classifier when heuristics are unsure",
-      "default": true,
-      "description": "When the keyword heuristics cannot tell how hard a message is, ask Haiku (one small, cheap call). It sees your message and the end of the reply it answers."
-    },
-    "judgeReactions": {
-      "type": "boolean",
-      "title": "Judge how each reply landed",
-      "default": true,
-      "description": "After each turn, Haiku reads your next message against the reply it answers and records accepted, correction, doubt or none (one small call per turn). Off: simple keyword rules only, which catch far less. /router quality shows the results."
-    },
     "respectManualSwitch": {
       "type": "boolean",
       "title": "Pause routing when you change the model yourself",
       "default": true,
       "description": "If you change the session model yourself, the router stops overriding it until you run /router auto."
     },
-    "showBand": {
-      "type": "boolean",
-      "title": "Show the router's decision above the prompt",
-      "default": true,
-      "description": "Shows a one-line band above the prompt with the model, effort and delegation picked for your last message."
-    },
     "escalateAfter": {
       "type": "number",
       "title": "Failed attempts before moving up a model",
       "default": 2,
       "description": "How many times you report that a fix failed before the router moves up one model and raises effort."
-    },
-    "longChatTokens": {
-      "type": "number",
-      "title": "Context size that counts as a long chat",
-      "default": 300000,
-      "description": "Above this many tokens, the router tells you what re-reading the chat costs on each message and offers to compact it after the reply, once and again each time it grows by 200k. 0 turns it off."
     }
   },
   "license": "MIT"

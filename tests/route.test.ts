@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'claude-code/testing'
 
 import type { Decision } from '../types'
-import { decide, detectOverride, estUsd, ownWords, priceOf, raiseIfTroubled, troubledKinds, turnSaving, formatQuality, fromClassifier, guardSwitch, heuristic, isFollowUp, parseReaction, reactionPrompt, ruleReaction, switchCost, wilson } from '../hooks/route'
+import { decide, detectOverride, estUsd, learnPrice, loadPriceScales, ownWords, priceOf, priceScales, raiseIfTroubled, troubledKinds, turnSaving, formatQuality, fromClassifier, guardSwitch, heuristic, isFollowUp, parseReaction, reactionPrompt, ruleReaction, switchCost, wilson } from '../hooks/route'
 
 const base = { last: null, forced: null, failStreak: 0, maxTier: 'opus' as const, escalateAfter: 2 }
 
@@ -239,5 +239,38 @@ describe('learning from corrections', () => {
   })
   test('a few corrections prove nothing', () => {
     expect(troubledKinds([...f('question', 'correction', 8), ...f('bug fix', 'accepted', 60)]).size).toBe(0)
+  })
+})
+
+describe('prices follow the engine', () => {
+  const u = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 1_000_000, cache_creation_input_tokens: 0 } // $0.20 at the table's Opus price
+  const M = 'claude-opus-5-6'
+
+  test('an agreed rate is picked up after three calls, and used for the family alias too', () => {
+    loadPriceScales({})
+    expect([0.1, 0.1, 0.1].map(x => learnPrice(M, u, x))).toEqual([false, false, true])
+    expect(Math.round(priceOf(M).read * 1000)).toBe(0.1 * 1000)
+    expect(Math.round(priceOf('opus').input * 1000)).toBe(2 * 1000)
+    expect(priceOf('claude-sonnet-5-6').input).toBe(2)
+    loadPriceScales({})
+  })
+  test('other work finishing meanwhile does not raise the price', () => {
+    loadPriceScales({})
+    for (const x of [0.9, 0.2, 0.5, 0.2]) learnPrice(M, u, x)
+    expect(Math.round(priceOf(M).read * 1000)).toBe(0.2 * 1000)
+    expect(priceScales()).toEqual({})
+  })
+  test('a price rise is followed once the older calls are out of sight', () => {
+    loadPriceScales({})
+    for (let i = 0; i < 20; i++) learnPrice(M, u, 0.2)
+    for (let i = 0; i < 20; i++) learnPrice(M, u, 0.3)
+    expect(Math.round(priceOf(M).read * 1000)).toBe(0.3 * 1000)
+    loadPriceScales({})
+  })
+  test('nonsense from the engine or the store is ignored', () => {
+    loadPriceScales({ a: 'x', b: 0, c: 1e9 })
+    expect(priceScales()).toEqual({})
+    for (const x of [0, -1, NaN, 500]) expect(learnPrice(M, u, x)).toBe(false)
+    loadPriceScales(null)
   })
 })
