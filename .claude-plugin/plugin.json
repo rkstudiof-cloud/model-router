@@ -1,6 +1,6 @@
 {
   "name": "model-router",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Picks the model, effort and delegation for each message to keep costs down without losing quality",
   "types": "./types/index.d.ts",
   "userConfig": {
@@ -50,7 +50,7 @@
       "type": "number",
       "title": "Context size that counts as a long chat",
       "default": 300000,
-      "description": "Above this many tokens, the router tells you what re-reading the chat costs on each message, once and again each time it grows by 200k. 0 turns it off."
+      "description": "Above this many tokens, the router tells you what re-reading the chat costs on each message and offers to compact it after the reply, once and again each time it grows by 200k. 0 turns it off."
     }
   },
   "license": "MIT"

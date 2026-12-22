@@ -2,6 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type {
+  CompactPlan,
   Decision,
   Effort,
   Feedback,
@@ -14,11 +15,14 @@ import type {
   TurnLock,
 } from '../types'
 import {
+  COMPACTED,
+  COMPACT_KEEP,
   EMPTY_STATS,
   LABEL,
   LONG_CHAT_STEP,
   TASK_SYSTEM,
   chatCost,
+  compactCost,
   kTokens,
   kindOf,
   parseTask,
@@ -72,6 +76,7 @@ const alwaysSwitch = atom({ plugin: 'model-router', key: 'alwaysSwitch' } as con
 // How many tokens the chat held at its last model call, and at the last long-chat notice.
 const context = atom({ plugin: 'model-router', key: 'context' } as const, 0)
 const longChatTold = atom({ plugin: 'model-router', key: 'longChatTold' } as const, 0)
+const compactPlan = atom({ plugin: 'model-router', key: 'compactPlan' } as const, 'no' as CompactPlan)
 
 // -2: the totals under -1 were priced with the wrong table and lost writes between sessions.
 const LIFETIME = 'lifetime-stats-2'
@@ -220,19 +225,49 @@ async function recordTurn(
 
 /**
  * Most of what a long chat costs is re-reading it on every model call, whichever model answers.
- * Say so once when it passes the limit, and again each time it has grown a good deal more.
+ * Ask once when it passes the limit, and again each time it has grown a good deal more, whether
+ * to compact it. The compaction waits for the reply: the engine refuses one under a prompt.
  */
-async function noteLongChat($: EngineInterface, model: string, tokens: number, limit: number): Promise<void> {
+async function offerCompact($: EngineInterface, model: string, tokens: number, limit: number): Promise<void> {
   if (limit <= 0) return
   const told = await read($, longChatTold)
   if (tokens < limit) {
     if (told !== 0) await update($, longChatTold, () => 0) // compacted
     return
   }
+  if ((await read($, compactPlan)) !== 'no') return
   if (told !== 0 && tokens < told + LONG_CHAT_STEP) return
   await update($, longChatTold, () => tokens)
-  const { turn } = chatCost(model, tokens)
-  $.ui.toast(`This chat holds ${kTokens(tokens)} tokens: re-reading it costs about ${money(turn)} a message. For the next separate task, a new chat or /compact is much cheaper.`)
+  const now = money(chatCost(model, tokens).turn)
+  const after = money(chatCost(model, COMPACTED).turn)
+  const once = 'Compact after this reply'
+  const always = `Always at ${kTokens(limit)} in this chat`
+  try {
+    const answer = await $.ui.ask(
+      `This chat holds ${kTokens(tokens)} tokens, and re-reading them costs about ${now} on every message. Compacting it to a summary costs about ${money(compactCost(model, tokens))} once, then about ${after} a message. Finer details of earlier work are lost. Compact it?`,
+      { header: 'Long chat', options: [once, always, 'Keep it whole'] },
+    )
+    if (answer === once) await update($, compactPlan, () => 'once' as CompactPlan)
+    if (answer === always) await update($, compactPlan, () => 'always' as CompactPlan)
+  } catch {
+    // Dismissed, or nobody to ask.
+    $.ui.toast(`This chat holds ${kTokens(tokens)} tokens: about ${now} a message to re-read. /compact or a new chat for the next task is much cheaper.`)
+  }
+}
+
+/** Compacts at the end of a turn when you asked for it. `/compact` is the one way that works in every kind of session. */
+async function compactIfPlanned($: EngineInterface, limit: number): Promise<void> {
+  const plan = await read($, compactPlan)
+  if (plan === 'no' || (await read($, context)) < limit) return
+  // First, so the compaction's own turn cannot start another.
+  await update($, context, () => 0)
+  if (plan === 'once') await update($, compactPlan, () => 'no' as CompactPlan)
+  try {
+    await $.command.run({ command: 'compact', args: COMPACT_KEEP })
+    await bumpStats($, { compactions: 1 })
+  } catch {
+    $.ui.toast('Model router could not compact this chat. Run /compact yourself.')
+  }
 }
 
 export const describe = (d: Decision): string =>
@@ -340,7 +375,7 @@ export const register: Register = (on, options) => {
 
     const usage = await $.session.usage()
     const tokens = usage.context.tokens ?? 0
-    await noteLongChat($, now, tokens, cfg.longChatTokens)
+    await offerCompact($, now, tokens, cfg.longChatTokens)
 
     // A model outside Haiku, Sonnet and Opus (Fable, say) was picked on purpose and cannot be ranked
     // against them: leave it alone unless you name a model yourself.
@@ -479,7 +514,7 @@ export const register: Register = (on, options) => {
             if (!(sameModel && sameEffort)) {
               // Same family: keep the exact model id (an alias could name a newer version and lose the cache).
               target = sameModel ? {} : { model: l.tier }
-              if (!sameEffort && l.effort !== null && l.tier !== 'haiku') target.effort = l.effort
+              if (!sameEffort && l.effort !== null) target.effort = l.effort
               if (target.model === undefined && target.effort === undefined) target = null
             }
           }
@@ -528,6 +563,8 @@ export const register: Register = (on, options) => {
     } catch {
       // Recording quality never breaks a turn.
     }
+    // Not after a stop or an error: you may want to pick that turn up as it stands.
+    if (e.reason === 'answer' && !e.isAborted) await compactIfPlanned($, cfg.longChatTokens)
     return res
   })
 
@@ -539,6 +576,7 @@ export const register: Register = (on, options) => {
       await update($, forced, () => null)
       await update($, turnedDown, () => [])
       await update($, alwaysSwitch, () => false)
+      await update($, compactPlan, () => 'no' as CompactPlan)
       // Take whatever model is selected now as the new baseline.
       await update($, sessionModel, () => null)
       return { text: 'Model router: automatic routing on.' }

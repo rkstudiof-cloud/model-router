@@ -572,6 +572,19 @@ export function chatCost(model: string, contextTokens: number): { call: number; 
   return { call, turn: call * TURN_STEPS.medium }
 }
 
+/** What a compacted chat holds, and the summary it takes to get there: 171 real compactions, median. */
+export const COMPACTED = 58_000
+const SUMMARY_OUTPUT = 8_000
+
+/** One compaction: read the chat from cache, write the summary, and cache the short chat. */
+export function compactCost(model: string, contextTokens: number): number {
+  const p = priceOf(model, contextTokens)
+  return (contextTokens * p.read + SUMMARY_OUTPUT * p.output + COMPACTED * p.input * CACHE_WRITE) / 1e6
+}
+
+export const COMPACT_KEEP =
+  'Keep every open task, decision and its reason, file path, branch, pull request and issue number, what was checked and how, and any question still waiting for my answer.'
+
 /** After a notice, stay quiet until the chat has grown by this much more. */
 export const LONG_CHAT_STEP = 200_000
 
@@ -649,6 +662,7 @@ export const EMPTY_STATS: RouterStats = {
   escalations: 0,
   heldSwitches: 0,
   overrides: 0,
+  compactions: 0,
 }
 
 export function addStats(a: RouterStats, b: Partial<RouterStats>): RouterStats {
@@ -667,6 +681,7 @@ export function addStats(a: RouterStats, b: Partial<RouterStats>): RouterStats {
     escalations: a.escalations + (b.escalations ?? 0),
     heldSwitches: a.heldSwitches + (b.heldSwitches ?? 0),
     overrides: a.overrides + (b.overrides ?? 0),
+    compactions: (a.compactions ?? 0) + (b.compactions ?? 0), // totals from 0.6.0 have none
   }
 }
 
@@ -687,6 +702,6 @@ export function formatStats(s: RouterStats, title: string): string {
     `${title}`,
     `  turns: ${s.turns}   model calls: Haiku ${s.steps.haiku} · Sonnet ${s.steps.sonnet} · Opus ${s.steps.opus}${s.steps.other ? ` · other ${s.steps.other}` : ''}`,
     `  estimated cost: ${money(s.estUsd)}   on your session model: ${money(s.baselineUsd)}   saved: ${money(saved)} (${pct}%)`,
-    `  classifier calls: ${s.classifierCalls}   escalations: ${s.escalations}   held switches: ${s.heldSwitches}   overrides: ${s.overrides}`,
+    `  classifier calls: ${s.classifierCalls}   escalations: ${s.escalations}   held switches: ${s.heldSwitches}   overrides: ${s.overrides}   compactions: ${s.compactions ?? 0}`,
   ].join('\n')
 }

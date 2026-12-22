@@ -41,7 +41,12 @@ export type RouterStats = {
   escalations: number
   heldSwitches: number
   overrides: number
+  /** Chats compacted at your word; absent in totals kept by 0.6.0. */
+  compactions?: number
 }
+
+/** What you answered when a chat got long: compact it after this reply, every time, or not. */
+export type CompactPlan = 'no' | 'once' | 'always'
 
 /**
  * A quality signal about one turn of work, or about a suggested switch.
@@ -116,6 +121,7 @@ declare module 'claude-code' {
       alwaysSwitch: boolean
       context: number
       longChatTold: number
+      compactPlan: CompactPlan
     }
   }
 }

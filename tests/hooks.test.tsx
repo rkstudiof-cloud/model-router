@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On, TurnStepInput } from 'claude-code'
 
-type World = { model: string; contextTokens: number; classify?: string; classifyThrows?: boolean; answer?: 'switch' | 'stay' | 'always' | 'dismiss'; asked?: string[]; judge?: string; judgeThrows?: boolean; judged?: string[]; sized?: string[]; toasts?: string[] }
+type World = { model: string; contextTokens: number; classify?: string; classifyThrows?: boolean; answer?: 'switch' | 'stay' | 'always' | 'dismiss'; asked?: string[]; judge?: string; judgeThrows?: boolean; judged?: string[]; sized?: string[]; toasts?: string[]; compact?: 0 | 1 | 2; commands?: string[]; commandFails?: boolean; cacheRead?: number }
 
 // The engine beneath the plugin: each hook answers a call the mod makes on `$`.
 function world(on: On, w: World, steps: TurnStepInput[], statuses: string[]) {
@@ -35,10 +35,20 @@ function world(on: On, w: World, steps: TurnStepInput[], statuses: string[]) {
   // $.ui.ask is a call of the AskUserQuestion tool: answer it as the person would.
   on('tool.call', { tool: 'AskUserQuestion' }, (_, e) => {
     const q = (e as unknown as { questions: { question: string; options: { label: string }[] }[] }).questions[0]!
+    if (/Compact it\?$/.test(q.question)) {
+      ;(w.asked ??= []).push(q.question)
+      if (w.compact === undefined) return { deny: 'dismissed' }
+      return { result: { questions: [q], answers: { [q.question]: q.options[w.compact]!.label } } }
+    }
     ;(w.asked ??= []).push(q.question)
     if (w.answer === 'dismiss') return { deny: 'dismissed' }
     const label = q.options[w.answer === 'stay' ? 1 : w.answer === 'always' ? 2 : 0]!.label
     return { result: { questions: [q], answers: { [q.question]: label } } }
+  })
+  on('command.run', { command: 'compact' }, (_, e) => {
+    ;(w.commands ??= []).push(`/${e.command} ${e.args}`)
+    if (w.commandFails) throw new Error('busy')
+    return {} as never
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('prompt.submit', (_, e) => ({ text: e.text, context: e.context }))
@@ -51,7 +61,7 @@ function world(on: On, w: World, steps: TurnStepInput[], statuses: string[]) {
       answer: '',
       toolUses: [],
       stopReason: 'end_turn' as const,
-      usage: { model: e.model, input_tokens: 1000, output_tokens: 200, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+      usage: { model: e.model, input_tokens: 1000, output_tokens: 200, cache_read_input_tokens: w.cacheRead ?? 0, cache_creation_input_tokens: 0 },
     }
   })
 }
@@ -76,8 +86,8 @@ test('a trivial prompt runs on Haiku for every step of its turn', async ($, on) 
   await step($, 't1', 1)
 
   expect(steps.map(s => s.model)).toEqual(['haiku', 'haiku'])
-  // Haiku gets no effort rewrite.
-  expect(steps[0]?.effort).toBe('high')
+  // At the effort the router said, not the one the session had for Opus.
+  expect(steps.map(s => s.effort)).toEqual(['low', 'low'])
 })
 
 test('a hard prompt on an Opus session passes through untouched', async ($, on) => {
@@ -429,7 +439,7 @@ test('a model you turned down is not suggested again until /router auto', async 
 
 test('a model the router cannot rank is left alone', async ($, on) => {
   const steps: TurnStepInput[] = []
-  const w: World = { model: 'claude-fable-5-2', contextTokens: 300_000 }
+  const w: World = { model: 'claude-fable-5-2', contextTokens: 200_000 }
   world(on, w, steps, [])
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   await $.prompt.submit(submit('fix the typo in the README'))
@@ -523,19 +533,72 @@ test('"Always switch in this chat" stops the questions', async ($, on) => {
   expect(steps[1]?.model).toBe('claude-opus-5-6')
 })
 
-test('a long chat is pointed out once, then again only after it has grown', async ($, on) => {
+const HARD_TASK = 'there is a race condition in the job queue'
+
+/** One whole turn in a chat of `tokens`, as the engine reports them. */
+async function turn($: Engine, w: World, id: string, tokens: number, isAborted = false) {
+  w.contextTokens = tokens
+  w.cacheRead = tokens
+  await $.prompt.submit(submit(HARD_TASK))
+  await step($, id, 0, 'claude-opus-5-6')
+  await finish($, id, 'Done.', isAborted)
+}
+
+test('a long chat is offered once, then again only after it has grown', async ($, on) => {
+  const w: World = { model: 'claude-opus-5-6', contextTokens: 400_000, compact: 2 }
+  world(on, w, [], [])
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await turn($, w, 't1', 400_000)
+  await turn($, w, 't2', 420_000)
+  expect(w.asked?.length).toBe(1)
+  // 400k x $0.20/M x 11 calls, then 58k.
+  expect(w.asked?.[0]).toMatch(/400k tokens.*\$0\.88 on every message.*about \$0\.70 once, then about \$0\.13 a message/)
+  await turn($, w, 't3', 610_000)
+  expect(w.asked?.length).toBe(2)
+  // "Keep it whole"
+  expect(w.commands ?? []).toEqual([])
+})
+
+test('"Compact after this reply" compacts once, when the reply is done', async ($, on) => {
+  const w: World = { model: 'claude-opus-5-6', contextTokens: 400_000, cacheRead: 400_000, compact: 0 }
+  world(on, w, [], [])
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.prompt.submit(submit(HARD_TASK))
+  await step($, 't1', 0, 'claude-opus-5-6')
+  expect(w.commands ?? []).toEqual([])
+  await finish($, 't1', 'Done.')
+  expect(w.commands?.length).toBe(1)
+  expect(w.commands?.[0]).toMatch(/^\/compact Keep every open task/)
+  // The compaction's own turn, and later turns, start no other.
+  await finish($, 't1b', '')
+  await turn($, w, 't2', 60_000)
+  await turn($, w, 't3', 420_000, true)
+  expect(w.commands?.length).toBe(1)
+})
+
+test('"Always" compacts every time without asking again, but not a turn you stopped', async ($, on) => {
+  const w: World = { model: 'claude-opus-5-6', contextTokens: 400_000, compact: 1 }
+  world(on, w, [], [])
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await turn($, w, 't1', 400_000)
+  await turn($, w, 't2', 60_000)
+  await turn($, w, 't3', 310_000, true)
+  expect(w.commands?.length).toBe(1)
+  await turn($, w, 't4', 320_000)
+  expect(w.commands?.length).toBe(2)
+  expect(w.asked?.length).toBe(1)
+})
+
+test('a dismissed offer or a failed compaction says what to do instead', async ($, on) => {
   const w: World = { model: 'claude-opus-5-6', contextTokens: 400_000 }
   world(on, w, [], [])
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
-  const say = () => $.prompt.submit(submit('there is a race condition in the job queue'))
-  await say()
-  await say()
-  expect(w.toasts?.length).toBe(1)
-  // 400k x $0.20/M x 11 calls
-  expect(w.toasts?.[0]).toMatch(/400k tokens.*\$0\.88 a message/)
-  w.contextTokens = 610_000
-  await say()
-  expect(w.toasts?.length).toBe(2)
+  await turn($, w, 't1', 400_000)
+  expect(w.toasts?.[0]).toMatch(/\/compact or a new chat/)
+  w.compact = 0
+  w.commandFails = true
+  await turn($, w, 't2', 700_000)
+  expect(w.toasts?.[1]).toMatch(/could not compact/)
 })
 
 test('a pasted list is not taken for several tasks', async ($, on) => {
