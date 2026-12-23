@@ -1,7 +1,21 @@
 // The picture of a person's own results: pure functions from totals to SVG and HTML.
-import type { Lifetime, RouterStats } from '../types'
-import { FONT, MOODS, ORDER, SOFT, ambient, esc, f, neon, paints, personaOf, ribbons, stopLabels, text } from './art'
-import type { Mood } from './art'
+import type { Lifetime, ModelTier, RouterStats } from '../types'
+import { DIN, NAME, UI, esc, f, figure, text } from './sign'
+import { dayKey } from './route'
+
+export type Mood = 'yellow' | 'blue' | 'black'
+type Ground = { label: string; ground: string; ink: string; soft: string; line: string; tiers: Record<ModelTier, string> }
+
+/** A card is a sign: one flat color, one ink. The models keep their order, small to large, as steps of the ink. */
+export const MOODS: Record<Mood, Ground> = {
+  yellow: { label: 'Yellow', ground: '#FFC21A', ink: '#111111', soft: '#4A3A00', line: '#1111112E', tiers: { haiku: '#E07B1F', sonnet: '#0B8F63', opus: '#2563EB', fable: '#C2307A' } },
+  blue: { label: 'Blue', ground: '#1F4FE0', ink: '#FFFFFF', soft: '#D5DFFF', line: '#FFFFFF40', tiers: { haiku: '#FFC21A', sonnet: '#5BE0AE', opus: '#FFFFFF', fable: '#FF9CCB' } },
+  black: { label: 'Black', ground: '#0B0C0E', ink: '#F6F7F8', soft: '#A4A8AF', line: '#FFFFFF2E', tiers: { haiku: '#E07B1F', sonnet: '#17A673', opus: '#3B78FF', fable: '#E0569B' } },
+}
+export const isMood = (s: unknown): s is Mood => typeof s === 'string' && s in MOODS
+
+const ORDER: readonly ModelTier[] = ['haiku', 'sonnet', 'opus', 'fable']
+export const percent = (share: number): string => (share < 0.01 ? '<1%' : share > 0.99 && share < 1 ? '>99%' : `${Math.round(share * 100)}%`)
 
 export const REPO = 'https://github.com/rkstudiof-cloud/model-router'
 
@@ -14,6 +28,20 @@ export function short(n: number): string {
 }
 const trim = (n: number): string => (n >= 99.5 ? String(Math.round(n)) : n.toFixed(1).replace(/\.0$/, ''))
 
+export type Persona = { name: string; line: string }
+
+/** The kind of router someone is, read off how their calls split. */
+export function personaOf(calls: Partial<Record<ModelTier, number>>): Persona {
+  const total = ORDER.reduce((n, t) => n + (calls[t] ?? 0), 0) || 1
+  const s = (t: ModelTier) => (calls[t] ?? 0) / total
+  if (s('fable') >= 0.15) return { name: 'Moonshot', line: 'Saves the biggest model for the biggest ideas.' }
+  if (s('opus') + s('fable') >= 0.85) return { name: 'Deep Diver', line: 'Goes straight for the hard problems.' }
+  if (s('haiku') >= 0.4) return { name: 'Speedrunner', line: 'Small model, big throughput.' }
+  if (ORDER.filter(t => s(t) >= 0.15).length >= 3) return { name: 'Conductor', line: 'Right model, right moment.' }
+  if (s('sonnet') >= 0.5) return { name: 'Steady Hand', line: 'Ships every day without overspending.' }
+  return { name: 'Strategist', line: 'Heavy thinking up top, quick hands below.' }
+}
+
 // ---------------------------------------------------------------- what the poster says
 
 export type Results = Pick<RouterStats, 'steps' | 'estUsd' | 'baselineUsd' | 'chatSavedUsd' | 'compactions' | 'turns' | 'since' | 'sparedTokens'> & {
@@ -24,7 +52,8 @@ export type Results = Pick<RouterStats, 'steps' | 'estUsd' | 'baselineUsd' | 'ch
 export type Headline = { id: 'saved' | 'spared' | 'calls'; label: string; figure: string; says: string }
 
 const DAY = 86_400_000
-export const daysSince = (since: number | undefined, now: number): number => (since === undefined ? 1 : Math.max(1, Math.ceil((now - since) / DAY)))
+/** Days counted, the first and today included. */
+export const daysSince = (since: number | undefined, now: number): number => (since === undefined ? 1 : Math.max(1, Math.round((new Date(now).setHours(12, 0, 0, 0) - new Date(since).setHours(12, 0, 0, 0)) / DAY) + 1))
 const period = (days: number): string => (days === 1 ? 'today' : `in ${days} days`)
 
 /** What can honestly be put in large figures, the strongest first. Calls are always true, so there is always one. */
@@ -56,7 +85,7 @@ export type PosterChoice = { theme: Mood; headline?: Headline['id']; name?: stri
 
 export const POSTER = { width: 1080, height: 1350 }
 
-const DATE: Intl.DateTimeFormatOptions = { day: 'numeric', month: 'short', timeZone: 'UTC' }
+const DATE: Intl.DateTimeFormatOptions = { day: 'numeric', month: 'short' }
 export const sayDay = (t: number): string => new Date(t).toLocaleDateString('en-GB', DATE)
 
 /** Calls on each of the last `n` days, quiet days included, from the first day counted. */
@@ -65,49 +94,51 @@ export function callsByDay(days: Lifetime['days'], now: number, n = 30): number[
   if (known.length === 0) return []
   const out: number[] = []
   for (let i = n - 1; i >= 0; i--) {
-    const key = new Date(now - i * DAY).toISOString().slice(0, 10)
+    const key = dayKey(new Date(now).setHours(12, 0, 0, 0) - i * DAY)
     if (key >= known[0]!) out.push(days![key]?.calls ?? 0)
   }
   return out
 }
 
+/** The size at which `s` in DIN fills `width`: its digits are about 0.55 of their height across. */
+const fit = (s: string, width: number, most: number): number => Math.min(most, width / Math.max(1, [...s].reduce((n, c) => n + (/[.,]/.test(c) ? 0.26 : /[MKB$]/.test(c) ? 0.62 : 0.53), 0)))
+
 /** LinkedIn's tall format, 1080 by 1350. `NAME` marks the name for the page that edits it. */
-export function posterSvg(r: Results, now: number, choice: PosterChoice, moving = false): string {
+export function posterSvg(r: Results, now: number, choice: PosterChoice): string {
   const { width: W, height: H } = POSTER
-  const m = 76
+  const M = 76, inner = W - 2 * M
+  const { ground, ink, soft, line, tiers } = MOODS[choice.theme]
   const all = headlines(r, now)
   const h = all.find(x => x.id === choice.headline) ?? all[0]!
   const who = personaOf(r.steps)
-  const big = neon(h.figure, m - 10, 124, 336, W - 2 * m + 20, MOODS[choice.theme].ground)
-  const under = 124 + big.h
-  const x1 = 744
-  const top = under + 104
-  const way = ribbons(r.steps, { x0: -40, x1, y: top, h: 896 - top }, { strands: 84, moving, least: 54 })
-  const days = callsByDay(r.days, now)
-  const chart = days.length >= 5
-  const list = facts(r, now).slice(0, chart ? 2 : 3)
-  const px = m + 34 + list.length * 232
-  const slot = Math.min(22, (W - m - 34 - px) / Math.max(1, days.length))
-  const peak = Math.max(1, ...days)
-  const bars = days.map((d, i) => {
-    const tall = Math.max(4, (d / peak) * 68)
-    return `<rect x="${f(px + i * slot)}" y="${f(1160 - tall)}" width="${f(slot * 0.58)}" height="${f(tall)}" rx="${f(Math.min(slot * 0.29, tall / 2))}" fill="url(#bar)"/>`
-  })
   const from = r.since === undefined ? now : r.since
   const range = sayDay(from) === sayDay(now) ? sayDay(now) : `${sayDay(from)} to ${sayDay(now)}`
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" font-family="${esc(FONT)}">${paints(-40, x1)}${ambient(choice.theme, W, H)}
-<defs><filter id="grain" x="0" y="0" width="100%" height="100%"><feTurbulence type="fractalNoise" baseFrequency=".85" numOctaves="2" seed="4"/><feColorMatrix values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 .55 -.18"/></filter></defs>
-${text(m, 88, 30, 'model-router', { weight: 700 })}${text(W - m, 88, 25, esc(range), { fill: SOFT, weight: 500, end: true })}
-${way.svg}${big.svg}
-${text(m, under + 50, 44, esc(h.says))}
-${stopLabels(way.stops, x1, 40)}
-${text(m - 4, 996, 82, who.name, { weight: 800 })}${text(m, 1042, 29, who.line, { fill: '#CBD5EF', weight: 500 })}
-<rect x="${m}" y="1078" width="${W - 2 * m}" height="136" rx="28" fill="#fff" fill-opacity=".07" stroke="url(#rim)" stroke-width="1.5"/>
-${list.map((x, i) => text(m + 34 + i * 232, 1146, 46, esc(x.value), { weight: 700 }) + text(m + 34 + i * 232, 1184, 22, esc(x.label), { fill: SOFT, weight: 500 })).join('')}
-${chart ? bars.join('') + text(px, 1190, 22, 'Calls a day', { fill: SOFT, weight: 500 }) : ''}
-${text(m, 1282, 28, esc((choice.name ?? '').trim().slice(0, 40)), { id: 'NAME' })}${text(W - m, 1282, 24, REPO.replace('https://', ''), { fill: SOFT, weight: 500, end: true })}
-${h.id === 'saved' ? text(m, 1318, 19, 'Estimated at list prices', { fill: SOFT, weight: 500 }) : ''}
-<rect width="${W}" height="${H}" filter="url(#grain)" opacity=".08" style="mix-blend-mode:overlay"/></svg>`
+  const size = fit(h.figure, inner, 380)
+  const base = 150 + size * 0.78
+  // Your calls, a block for each model as wide as its share.
+  const calls = ORDER.map(t => ({ t, n: r.steps[t] ?? 0 })).filter(x => x.n > 0)
+  const total = calls.reduce((n, x) => n + x.n, 0)
+  const top = 640, tall = 170
+  let at = M, blocks = ''
+  const wide = calls.map(x => Math.max(10, (x.n / total) * (inner - 6 * (calls.length - 1))))
+  const over = wide.reduce((a, b) => a + b, 0) / (inner - 6 * (calls.length - 1))
+  calls.forEach((x, i) => { const bw = wide[i]! / over; blocks += `<rect x="${f(at)}" y="${top}" width="${f(bw)}" height="${tall}" fill="${tiers[x.t]}"/>`; at += bw + 6 })
+  const labels = calls.map((x, i) => { const lx = M + (i * inner) / Math.max(4, calls.length); return `<rect x="${f(lx)}" y="${top + tall + 32}" width="20" height="20" fill="${tiers[x.t]}"/>` + text(lx + 32, top + tall + 50, NAME[x.t], { size: 27, fill: soft }) + text(lx, top + tall + 104, percent(x.n / total), { size: 48, din: true, weight: 700, fill: ink }) }).join('')
+  const days = callsByDay(r.days, now)
+  const list = facts(r, now).slice(0, days.length >= 5 ? 2 : 4)
+  const px = M + list.length * 232, slot = (W - M - px) / Math.max(1, days.length), peak = Math.max(1, ...days)
+  const bars = days.length < 5 ? '' : days.map((d, i) => { const b = Math.max(3, (d / peak) * 62); return `<rect x="${f(px + i * slot)}" y="${f(1156 - b)}" width="${f(slot - 3)}" height="${f(b)}" fill="${ink}"/>` }).join('') + text(px, 1190, 'Calls a day', { size: 24, fill: soft })
+  const small = list.map((x, i) => text(M + i * 232, 1146, x.value, { size: 56, din: true, weight: 700, fill: ink }) + text(M + i * 232, 1190, x.label, { size: 24, fill: soft })).join('')
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" font-family="${UI}"><rect width="${W}" height="${H}" fill="${ground}"/>
+${text(M, 100, 'model-router', { size: 36, din: true, weight: 700, fill: ink })}${text(W - M, 100, range, { size: 27, fill: soft, end: true })}
+${figure(M, base, size, h.figure, '', ink)}
+${text(M, base + size * 0.14 + 50, h.says, { size: 46, din: true, weight: 700, fill: ink })}
+${blocks}${labels}
+${text(M, 1010, `${who.name}.`, { size: 40, din: true, weight: 700, fill: ink })}${text(M, 1050, who.line, { size: 27, fill: soft })}
+<path d="M${M},1078H${W - M}M${M},1226H${W - M}" stroke="${line}" stroke-width="2"/>
+${small}${bars}
+${text(M, 1284, (choice.name ?? '').trim().slice(0, 40), { size: 30, weight: 600, fill: ink, id: 'NAME' })}${text(W - M, 1284, REPO.replace('https://', ''), { size: 25, fill: soft, end: true })}
+${h.id === 'saved' ? text(M, 1318, 'Estimated at API prices', { size: 21, fill: soft }) : ''}</svg>`
 }
 
 /** Words to go with the picture. The person edits them before posting. */
@@ -130,7 +161,7 @@ export function posterPage(r: Results, now: number, choice: PosterChoice): strin
   const themes = Object.keys(MOODS) as Mood[]
   const first = all.some(h => h.id === choice.headline) ? choice.headline! : all[0]!.id
   const data = {
-    svg: Object.fromEntries(themes.map(t => [t, Object.fromEntries(all.map(h => [h.id, posterSvg(r, now, { theme: t, headline: h.id }, true)]))])),
+    svg: Object.fromEntries(themes.map(t => [t, Object.fromEntries(all.map(h => [h.id, posterSvg(r, now, { theme: t, headline: h.id })]))])),
     text: Object.fromEntries(all.map(h => [h.id, postText(r, now, h.id)])),
     theme: choice.theme,
     headline: first,
@@ -140,12 +171,12 @@ export function posterPage(r: Results, now: number, choice: PosterChoice): strin
     `<label><input type="radio" name="${group}" value="${value}"${on ? ' checked' : ''}><span>${esc(label)}</span></label>`
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Your model-router card</title>
 <style>
-:root{color-scheme:light dark;--page:#F6F8FB;--ink:#14213D;--soft:#4A5C7A;--line:#C9D3E0;--field:#fff;--go:#2F62D9;--on:#fff}
-@media(prefers-color-scheme:dark){:root{--page:#0B1226;--ink:#EEF3FC;--soft:#A3B3D1;--line:#33415F;--field:#152040;--go:#7FA6F7;--on:#0B1226}}
-*{box-sizing:border-box}body{margin:0;background:var(--page);color:var(--ink);font:16px/1.5 ${FONT}}
+:root{color-scheme:light dark;--page:#F3F4F5;--ink:#101114;--soft:#5C616A;--line:#C9CDD3;--field:#fff;--go:#101114;--on:#fff}
+@media(prefers-color-scheme:dark){:root{--page:#0B0C0E;--ink:#F6F7F8;--soft:#A4A8AF;--line:#3A3E45;--field:#17191D;--go:#F6F7F8;--on:#101114}}
+*{box-sizing:border-box}body{margin:0;background:var(--page);color:var(--ink);font:16px/1.5 ${UI}}
 main{max-width:1080px;margin:0 auto;padding:40px 24px 64px;display:grid;grid-template-columns:minmax(0,520px) minmax(280px,1fr);gap:48px;align-items:start}
-#stage{perspective:1400px}#art{width:100%;aspect-ratio:4/5;border-radius:22px;overflow:hidden;position:relative;transform:rotateX(var(--x,0deg)) rotateY(var(--y,0deg));transition:transform .25s ease-out;box-shadow:0 30px 70px -28px rgba(10,14,40,.65)}#art svg{width:100%;height:100%;display:block}#art::after{content:'';position:absolute;inset:0;background:radial-gradient(420px circle at var(--mx,50%) var(--my,0%),rgba(255,255,255,.28),transparent 65%);mix-blend-mode:soft-light;opacity:var(--on-it,0);transition:opacity .25s;pointer-events:none}@media(prefers-reduced-motion:reduce){#art{transform:none!important;transition:none}}
-h1{font-size:28px;line-height:1.2;letter-spacing:-.4px;margin:0 0 28px;text-wrap:balance}
+#art{width:100%;aspect-ratio:4/5;border-radius:8px;overflow:hidden}#art svg{width:100%;height:100%;display:block}
+h1{font:700 32px/1.15 ${DIN};margin:0 0 28px;text-wrap:balance}
 fieldset{border:0;padding:0;margin:0 0 24px}legend,.name{font-weight:600;margin-bottom:8px;padding:0;display:block}
 fieldset div{display:flex;flex-wrap:wrap;gap:8px}fieldset label{cursor:pointer}fieldset input{position:absolute;opacity:0}
 fieldset span{display:block;padding:8px 16px;border:1.5px solid var(--line);border-radius:99px}
@@ -159,7 +190,7 @@ button,.go{font:inherit;font-weight:600;padding:11px 20px;border-radius:8px;bord
 <div id="stage"><div id="art" role="img" aria-label="Your card"></div></div>
 <div><h1>Share how your router is doing</h1>
 <fieldset><legend>Lead with</legend><div>${all.map(h => radio('headline', h.id, h.label, h.id === first)).join('')}</div></fieldset>
-<fieldset><legend>Mood</legend><div>${themes.map(t => radio('theme', t, MOODS[t].label, t === choice.theme)).join('')}</div></fieldset>
+<fieldset><legend>Color</legend><div>${themes.map(t => radio('theme', t, MOODS[t].label, t === choice.theme)).join('')}</div></fieldset>
 <label class="name" for="name">Name on the card</label><input id="name" maxlength="40" placeholder="Leave empty for none" value="${esc((choice.name ?? '').slice(0, 40))}">
 <div class="row"><button class="main" id="save">Download image</button><button id="copy">Copy image</button></div>
 <label class="name" for="text">Words for the post</label><textarea id="text"></textarea>
@@ -178,6 +209,6 @@ const say=t=>{$('said').textContent=t};
 $('save').onclick=async()=>{const a=document.createElement('a');a.href=URL.createObjectURL(await image('image/jpeg'));a.download='model-router-card.jpg';a.click();say('Downloaded as model-router-card.jpg.')};
 $('copy').onclick=async()=>{try{await navigator.clipboard.write([new ClipboardItem({'image/png':image('image/png')})]);say('Image copied.')}catch{say('This browser would not copy the image. Download it instead.')}};
 $('words').onclick=async()=>{try{await navigator.clipboard.writeText($('text').value);say('Words copied.')}catch{$('text').select();say('Press Ctrl+C or Cmd+C to copy the selected words.')}};
-$('text').oninput=()=>{edited=true;link()};$('name').oninput=draw;const st=$('stage'),A=$('art').style;st.onpointermove=e=>{const b=st.getBoundingClientRect(),x=(e.clientX-b.left)/b.width,y=(e.clientY-b.top)/b.height;A.setProperty('--y',(x-.5)*11+'deg');A.setProperty('--x',(.5-y)*9+'deg');A.setProperty('--mx',x*100+'%');A.setProperty('--my',y*100+'%');A.setProperty('--on-it',1)};st.onpointerleave=()=>{A.setProperty('--x','0deg');A.setProperty('--y','0deg');A.setProperty('--on-it',0)};document.querySelectorAll('input[type=radio]').forEach(i=>i.onchange=draw);draw();
+$('text').oninput=()=>{edited=true;link()};$('name').oninput=draw;document.querySelectorAll('input[type=radio]').forEach(i=>i.onchange=draw);draw();
 </script></body></html>`
 }

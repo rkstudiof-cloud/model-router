@@ -3,10 +3,9 @@ import type { Engine } from 'claude-code/testing'
 import type { TurnStepInput } from 'claude-code'
 
 import type { Feedback, ModelTier } from '../types'
-import { personaOf, strandsOf } from '../hooks/art'
 import { applyProof, checkResult, compareCheaper, trialOf } from '../hooks/evidence'
 import { limitNotice, longChatLimit, readLimits } from '../hooks/limits'
-import { callsByDay, headlines, posterPage, posterSvg, short } from '../hooks/poster'
+import { callsByDay, headlines, personaOf, posterPage, posterSvg, short } from '../hooks/poster'
 import { EMPTY_STATS, addLifetimeStats, asIfStayed, decide, guardSwitch, heuristic, parseSeparate, parseTask } from '../hooks/route'
 import { readSetup, usedName } from '../hooks/setup'
 import { HARD_TASK, command, finish, step, submit, turn, world } from './world'
@@ -50,7 +49,7 @@ describe('plan limits', () => {
 })
 
 test('a close limit is said once between sessions, and long chats are offered sooner', async ($, on) => {
-  const w: World = { model: OPUS, contextTokens: 120_000, compact: 2, now: NOW, limits: [{ kind: 'seven_day', percentUsed: 93, resetsAt: iso(NOW + DAY) }] }
+  const w: World = { model: OPUS, contextTokens: 120_000, compact: 2, now: NOW, disk: { 'after-compact-1': [60_000] }, limits: [{ kind: 'seven_day', percentUsed: 93, resetsAt: iso(NOW + DAY) }] }
   world(on, w, [], [])
   await $.session.start(START)
   await turn($, w, 't1', 120_000)
@@ -225,7 +224,7 @@ test('a declined trial changes nothing, and does not count as turning the model 
 })
 
 test('near a plan limit, a yes to compacting a smaller chat still compacts it', async ($, on) => {
-  const w: World = { model: OPUS, contextTokens: 150_000, compact: 0, now: NOW, limits: [{ kind: 'seven_day', percentUsed: 93, resetsAt: iso(NOW + DAY) }] }
+  const w: World = { model: OPUS, contextTokens: 150_000, compact: 0, now: NOW, disk: { 'after-compact-1': [60_000] }, limits: [{ kind: 'seven_day', percentUsed: 93, resetsAt: iso(NOW + DAY) }] }
   world(on, w, [], [])
   await $.session.start(START)
   await turn($, w, 't1', 150_000)
@@ -321,10 +320,16 @@ describe('the poster', () => {
     expect(headlines(TOTALS, NOW).map(h => [h.id, h.figure])).toEqual([['saved', '$35'], ['spared', '9.4M'], ['calls', '700']])
     expect(headlines({ ...TOTALS, chatSavedUsd: -10, sparedTokens: 0 }, NOW).map(h => h.id)).toEqual(['calls'])
   })
-  test('gives every model that was used some light, by its share', () => {
-    expect(strandsOf([1, 0, 999], 84)).toEqual([2, 0, 84])
-    expect(strandsOf([1, 1, 1, 1], 84)).toEqual([21, 21, 21, 21])
-    expect(strandsOf([0, 0], 84)).toEqual([0, 0])
+  test('gives every model that was used a block, and keeps the figure on the card', () => {
+    const svg = posterSvg({ ...TOTALS, steps: { haiku: 1, sonnet: 1, opus: 99_998, fable: 0, other: 0 } }, NOW, { theme: 'black' })
+    const blocks = [...svg.matchAll(/<rect x="([\d.]+)" y="640" width="([\d.]+)"/g)].map(m => [Number(m[1]), Number(m[2])] as const)
+    expect(blocks.length).toBe(3)
+    expect(Math.min(...blocks.map(b => b[1])) > 9).toBe(true)
+    expect(Math.round(blocks[2]![0] + blocks[2]![1])).toBe(1004)
+    for (const saved of [1.2, 35, 84_000]) {
+      const size = Number(/letter-spacing="[^"]*" fill="#111111">/.test(posterSvg({ ...TOTALS, chatSavedUsd: saved }, NOW, { theme: 'yellow' })) && /font-size="([\d.]+)" font-weight="700" letter/.exec(posterSvg({ ...TOTALS, chatSavedUsd: saved }, NOW, { theme: 'yellow' }))?.[1])
+      expect(size > 150 && size <= 380).toBe(true)
+    }
   })
   test('names the kind of router you are from how your calls split', () => {
     const of = (haiku: number, sonnet: number, opus: number, fable = 0) => personaOf({ haiku, sonnet, opus, fable }).name
@@ -336,18 +341,18 @@ describe('the poster', () => {
     expect(callsByDay(undefined, NOW)).toEqual([])
   })
   test('draws a name as text, never as markup', () => {
-    const svg = posterSvg(TOTALS, NOW, { theme: 'ember', name: '<script>alert(1)</script>"&' })
+    const svg = posterSvg(TOTALS, NOW, { theme: 'blue', name: '<script>alert(1)</script>"&' })
     expect(svg).not.toMatch(/<script/)
     expect(svg).toMatch(/&lt;script&gt;alert\(1\)&lt;\/script&gt;&quot;&amp;/)
     expect(svg.length).toBeLessThan(131_072)
-    const page = posterPage(TOTALS, NOW, { theme: 'ember', name: '"><img src=x onerror=alert(1)>' })
+    const page = posterPage(TOTALS, NOW, { theme: 'blue', name: '"><img src=x onerror=alert(1)>' })
     expect(page).not.toMatch(/<img/)
     expect((page.match(/<script>/g) ?? []).length).toBe(1)
   })
   test('leaves the test runs out until there are enough to mean something', () => {
-    const svg = (passed: number, failed: number) => posterSvg({ ...TOTALS, checks: { passed, failed } }, NOW, { theme: 'night' })
+    const svg = (passed: number, failed: number) => posterSvg({ ...TOTALS, checks: { passed, failed } }, NOW, { theme: 'black' })
     expect(svg(2, 4)).not.toMatch(/test runs passed/)
-    expect(svg(18, 2)).toMatch(/90%.*test runs passed/)
+    expect(svg(18, 2)).toMatch(/90%[^]*test runs passed/)
   })
   test('writes numbers a person can read', () => {
     expect([7, 1284, 48_213, 999_600, 48_200_000, 2.5e9].map(short)).toEqual(['7', '1,284', '48K', '1M', '48.2M', '2.5B'])
@@ -375,15 +380,17 @@ test('the dashboard opens once by itself, then on request, on every surface', as
   const said = await command($, 'dashboard')
   expect(said.text).toMatch(/dashboard is open/)
   const ui = await pane($, 'terminal')
-  expect((await ui.find({ type: 'Text', text: /Re-reading them costs/ }))?.text).toMatch(/401k tokens.*\$0\.88/)
-  expect((await ui.find({ type: 'Text', text: /weekly limit/ }))?.text).toMatch(/Going fast: 50%.*gone in 2 days at this pace, resets in 5 days/)
+  expect((await ui.find({ type: 'Text', text: /This chat is carrying/ }))?.text).toMatch(/401k tokens/)
+  expect((await ui.find({ type: 'Text', text: /Weekly limit: / }))?.text).toMatch(/50% used\. Runs out .* around /)
   await ui.unmount()
   for (const bodyColumns of [50, 140]) {
     const app = await $.ui.mount({ plugin: 'model-router', surface: 'desktop', component: 'Pane', requestId: 'model-router', props: { ...PANE, bodyColumns, placement: 'dock' } } as never)
-    const cards = (await app.findAll({ type: 'Svg' })) as unknown as { props: { alt: string; source: string } }[]
-    const alts = cards.map(c => c.props.alt)
-    for (const said of [/Your router type is/, /This chat holds 401k tokens and costs about \$0\.88/, /50% of your weekly limit used, gone in 2 days/, /22 Dec \$4\.00, 23 Dec \$9\.09/]) expect(alts.some(a => said.test(a))).toBe(true)
-    for (const c of cards) expect(c.props.source.length < 131_072).toBe(true)
+    const drawings = (await app.findAll({ type: 'Svg' })) as unknown as { props: { alt: string; source: string } }[]
+    expect(drawings.length).toBe(2)
+    expect(drawings[0]!.props.alt).toMatch(/Weekly limit: 50% used/)
+    expect(drawings[1]!.props.alt).toMatch(/This chat is carrying 401k tokens.*Re-reading chats is \d+% of your usage/)
+    for (const c of drawings) expect(c.props.source.length < 131_072).toBe(true)
+    expect(await app.find({ key: 'compact' } as never)).toBeDefined()
     await app.unmount()
   }
 })
@@ -395,8 +402,8 @@ test('the poster is chosen, named, written to disk and opened, with nothing priv
   expect((await command($, 'poster')).text).toMatch(/Your card/)
   const ui = await pane($, 'desktop')
   await ui.input({ key: 'name', text: 'Asha Rao' })
-  await ui.select({ key: 'theme', value: 'ember' })
-  expect(w.disk?.['poster-1']).toEqual({ theme: 'ember', name: 'Asha Rao' })
+  await ui.select({ key: 'theme', value: 'blue' })
+  expect(w.disk?.['poster-1']).toEqual({ theme: 'blue', name: 'Asha Rao' })
   await ui.press({ key: 'share' })
   const page = w.files?.['/home/me/.claude/model-router-poster.html'] ?? ''
   expect(page).toMatch(/Asha Rao/)

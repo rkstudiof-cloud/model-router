@@ -41,11 +41,19 @@ In the desktop app, where `/plugin` does not run: click + next to the prompt box
 
 <img src="docs/dashboard.jpg" alt="The dashboard, with made-up numbers" width="720">
 
-`/router dashboard` opens a pane inside Claude; *Full window* gives it the whole screen. Your calls stream across the top as light, one ribbon per model, as wide as its share. Below: what this chat costs per message, your plan limits and whether they will last, cost per day, how often you corrected each model, and what loads into every chat before you type. It opens by itself once, the first time. In a terminal it is drawn with text and bars.
+`/router dashboard` opens a pane inside Claude; *Full window* gives it the whole screen. It opens by itself once, the first time. In a terminal the same findings are drawn as text and bars.
+
+- **Your plan limit**, and when it runs out at this pace. The top stays plain while all is well, turns yellow when a limit won't last, and red when it is nearly gone. Without a plan limit your cost leads instead.
+- **This chat**, a bar for each message, as tall as what Claude had to re-read. Point at one to read it. When the chat is long it shows what the next messages cost as it is, and compacted.
+- **Which model ran what.** With suggestions on: how many messages a cheaper model could have taken, and why it didn't.
+- **Where your usage goes**: re-reading, new material and replies, by day.
+- **What loads before you type**, and how often you corrected each model.
+
+Dollars are estimates at API prices, not a bill.
 
 <img src="docs/poster.jpg" alt="Example share card, with made-up numbers" width="360">
 
-`/router poster` turns your own numbers into a card like this one (these numbers are an example). It gives you a router type, from Speedrunner to Deep Diver, based on how your calls split. Pick what to lead with, a mood and a name, then open it in your browser to download the image, copy it, or take the words to LinkedIn.
+`/router poster` turns your own numbers into a card like this one (these numbers are an example). It gives you a router type, from Speedrunner to Deep Diver, based on how your calls split. Pick what to lead with, a color and a name, then open it in your browser to download the image, copy it, or take the words to LinkedIn.
 
 - It holds totals only: no messages, file names or project names.
 - It is made on your computer and nothing is uploaded. LinkedIn can't be handed the image, so you add the downloaded file to the post yourself.
@@ -53,7 +61,7 @@ In the desktop app, where `/plugin` does not run: click + next to the prompt box
 
 ## What it does
 
-1. **Offers to compact a long chat.** Every model call re-reads the whole chat. Past `longChatTokens` (300k), and again for each 200k it grows, it says what that costs per message and offers to compact. It runs `/compact` once the reply is done, never after a turn you stopped, and asks for open tasks, decisions, file paths and unanswered questions to be kept. Finer details of earlier work are lost, as with any compaction.
+1. **Offers to compact a long chat.** Every model call re-reads the whole chat. Past `longChatTokens` (300k), and again for each 200k it grows, it says what that costs per message and offers to compact. It runs `/compact` once the reply is done, never after a turn you stopped, and asks for open tasks, decisions, file paths and unanswered questions to be kept. Finer details of earlier work are lost, as with any compaction. It goes by how big your chats really are after a compaction, and does not ask where little would be gained.
 2. **Moves a new task out of a long chat.** Answer *New task: use a fresh chat* and Claude hands the task over with a short brief instead of starting it there. Where Claude can start a session itself, it does; elsewhere it writes the brief for you to paste after `/clear`.
 3. **Warns before a plan limit runs out.** Once per limit, when it is nearly used up or will not last at your pace. Until it resets, long chats are offered sooner. Only on plans that report limits to Claude Code.
 4. **Says what changing the model costs** when you do it by hand and re-reading the chat costs $0.25 or more.

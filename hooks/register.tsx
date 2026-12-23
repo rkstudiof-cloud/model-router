@@ -3,6 +3,7 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type {
   Board,
+  ChatMessage,
   CompactPlan,
   Compacted,
   Decision,
@@ -19,8 +20,14 @@ import type {
   TurnLock,
 } from '../types'
 import {
-  COMPACTED,
   COMPACT_KEEP,
+  PAYS_FROM,
+  addCall,
+  addDay,
+  compactedSize,
+  longFrom,
+  routesOf,
+  splitCost,
   EMPTY_STATS,
   FRESH_NOTE,
   SEPARATE_SYSTEM,
@@ -73,11 +80,11 @@ import {
   tierOf,
 } from './route'
 import type { CacheTtl } from './route'
-import { isMood } from './art'
 import { PANE, drawDashboard, resultsOf } from './dashboard'
 import { applyProof, checkResult, recordOf, trialOf } from './evidence'
-import { limitNotice, longChatLimit, readLimits, worst } from './limits'
-import { posterPage } from './poster'
+import { addReadings, drawnLimits, freshest, limitNotice, longChatLimit, readLimits, worst } from './limits'
+import type { Readings } from './limits'
+import { isMood, posterPage } from './poster'
 import { loadedConnectors, readSetup, usedName } from './setup'
 import type { Used } from './setup'
 
@@ -104,6 +111,9 @@ const alwaysSwitch = atom({ plugin: 'model-router', key: 'alwaysSwitch' } as con
 // How many tokens the chat held at its last model call, and at the last long-chat notice.
 const context = atom({ plugin: 'model-router', key: 'context' } as const, 0)
 const longChatTold = atom({ plugin: 'model-router', key: 'longChatTold' } as const, 0)
+// The open chat message by message, and whether its next call is the first since a compaction.
+const messages = atom({ plugin: 'model-router', key: 'messages' } as const, [] as readonly ChatMessage[], { shape: 'messages-1' })
+const justCompacted = atom({ plugin: 'model-router', key: 'justCompacted' } as const, false)
 const compactPlan = atom({ plugin: 'model-router', key: 'compactPlan' } as const, 'no' as CompactPlan)
 const compacted = atom({ plugin: 'model-router', key: 'compacted' } as const, null as Compacted | null)
 
@@ -116,9 +126,11 @@ const usedNames = atom({ plugin: 'model-router', key: 'usedNames' } as const, {}
 // How the last test run of this turn ended.
 const lastCheck = atom({ plugin: 'model-router', key: 'lastCheck' } as const, null as 'passed' | 'failed' | null)
 // The dashboard: what it draws, and which of its two pages is open (null: closed).
-const board = atom({ plugin: 'model-router', key: 'board' } as const, null, { shape: 'board-1' })
+const board = atom({ plugin: 'model-router', key: 'board' } as const, null, { shape: 'board-2' })
 const view = atom({ plugin: 'model-router', key: 'view' } as const, null as 'home' | 'poster' | null)
-const poster = atom({ plugin: 'model-router', key: 'poster' } as const, { theme: 'night', name: '' } as PosterPrefs)
+const poster = atom({ plugin: 'model-router', key: 'poster' } as const, { theme: 'yellow', name: '' } as PosterPrefs, { shape: 'poster-2' })
+// True for the drawing that opens the dashboard: it moves once, and never again.
+const opening = atom({ plugin: 'model-router', key: 'opening' } as const, false)
 
 // -3: totals under -2 took credit for helper agents Claude ran on cheaper models by itself.
 const LIFETIME = 'lifetime-stats-3'
@@ -130,6 +142,9 @@ const POSTER = 'poster-1'
 const LIMITS_TOLD = 'limits-told-1'
 const TRIALS = 'trial-count-1'
 const WELCOMED = 'welcomed-1'
+const DAYS = 'days-1'
+const READINGS = 'limit-readings-1'
+const AFTER = 'after-compact-1'
 const FEEDBACK = 'quality-signals-2'
 /** Where 0.3.0 kept signals, with message text. */
 const OLD_FEEDBACK = 'quality-signals-1'
@@ -254,6 +269,7 @@ async function logDecision($: EngineInterface, snippet: string, d: Decision): Pr
     delegate: d.delegate,
     source: d.source,
     reason: d.held ?? d.reason,
+    ...(d.wanted ? { wanted: d.wanted } : {}),
   }
   await change($, LOG, append(entry, LOG_MAX)).catch(() => undefined)
 }
@@ -307,6 +323,14 @@ async function recordTurn(
   await update($, lastTurn, () => turn)
 }
 
+/** What this chat would hold once compacted: as seen here before, or its own setup and a summary. */
+async function sizeAfter($: EngineInterface): Promise<number> {
+  const seen = (await $.store.get(AFTER).catch(() => undefined)) as number[] | undefined
+  if (seen?.length) return compactedSize(seen)
+  const b = (await $.session.usage({ breakdown: 'summary' })).context.breakdown
+  return compactedSize(undefined, b ? readSetup(b, undefined, 0).base : undefined)
+}
+
 /**
  * Most of what a long chat costs is re-reading it on every model call, whichever model answers.
  * Ask once when it passes the limit, and again each time it has grown a good deal more, whether
@@ -325,9 +349,11 @@ async function offerCompact(
   if (tokens < limit) return undefined
   if (c.withAlways && (await read($, compactPlan)) === 'always') return undefined
   if (told !== 0 && tokens < told + LONG_CHAT_STEP) return undefined
+  const left = await sizeAfter($)
+  if (tokens < left * PAYS_FROM) return undefined
   await update($, longChatTold, () => tokens, { lasts: 'transcript' })
   const now = money(chatCost(model, tokens).turn)
-  const after = money(chatCost(model, COMPACTED).turn)
+  const after = money(chatCost(model, left).turn)
   await bumpStats($, { offers: 1 })
   const once = 'Compact after this reply'
   const always = `Always at ${kTokens(limit)} in this chat`
@@ -391,15 +417,27 @@ async function saveUsed($: EngineInterface): Promise<void> {
   })
 }
 
-/** Reads everything the dashboard draws. */
-async function refreshBoard($: EngineInterface): Promise<void> {
+/** Keeps how far each plan limit has come, for the line the dashboard draws. */
+async function noteLimits($: EngineInterface): Promise<Readings | undefined> {
   const now = await $.clock.now()
+  const limits = readLimits((await $.session.usage()).rateLimits, now)
+  const held = (await $.store.get(READINGS)) as Readings | undefined
+  if (addReadings(held, limits, now) === held || limits.length === 0) return held
+  let next = held
+  await change($, READINGS, prev => (next = addReadings(prev as Readings | undefined, limits, now)))
+  return next
+}
+
+/** Reads everything the dashboard draws. `isOpening`: it is about to be shown for the first time. */
+async function refreshBoard($: EngineInterface, isOpening = false): Promise<void> {
+  const now = await $.clock.now()
+  const readings = await noteLimits($).catch(() => undefined)
   const usage = await $.session.usage({ breakdown: 'summary' })
   const total = ((await $.store.get(LIFETIME)) as Lifetime | undefined) ?? { ...EMPTY_STATS, since: now }
   const list = ((await $.store.get(FEEDBACK)) as Feedback[] | undefined) ?? []
   const used = (await $.store.get(USED)) as Used | undefined
   const kept = (await $.store.get(POSTER)) as PosterPrefs | undefined
-  if (kept) await update($, poster, () => ({ ...kept, theme: isMood(kept.theme) ? kept.theme : 'night' }))
+  if (kept) await update($, poster, () => ({ ...kept, theme: isMood(kept.theme) ? kept.theme : 'yellow' }))
   const b = usage.context.breakdown
   const models = TIERS.map(tier => {
     const mine = list.filter(f => f.tier === tier && !startsInjected(f.snippet))
@@ -416,13 +454,25 @@ async function refreshBoard($: EngineInterface): Promise<void> {
       })
     }
   }
-  const next: Board = { at: now, total, limits: readLimits(usage.rateLimits, now), models, setup: b ? readSetup(b, used, now) : null }
+  const setup = b ? readSetup(b, used, now) : null
+  const next: Board = {
+    at: now,
+    total,
+    limits: drawnLimits(readLimits(freshest(usage.rateLimits, readings), now), readings),
+    days: ((await $.store.get(DAYS)) as Board['days'] | undefined) ?? {},
+    routes: routesOf(((await $.store.get(LOG)) as LogEntry[] | undefined) ?? []),
+    chat: await read($, messages),
+    after: compactedSize((await $.store.get(AFTER)) as number[] | undefined, setup?.base),
+    models,
+    setup,
+  }
+  await update($, opening, () => isOpening)
   await update($, board, () => next)
 }
 
 async function openDashboard($: EngineInterface, page: 'home' | 'poster'): Promise<boolean> {
   await update($, view, () => page)
-  await refreshBoard($)
+  await refreshBoard($, true)
   const opened = await $.ui.open({ id: PANE, title: 'Model router' })
   return opened.isPlaced
 }
@@ -457,7 +507,7 @@ async function compactIfPlanned($: EngineInterface, c: { longChat: number; warns
   const { context: window, promptCache, rateLimits } = await $.session.usage({ breakdown: 'summary' })
   // A yes stands for the chat it was asked about, whatever the limit was then. "Always" goes by the limit of now.
   const level = c.warns ? (worst(readLimits(rateLimits, await $.clock.now()))?.level ?? 'ok') : 'ok'
-  if (before < (plan === 'once' ? MIN_LONG_CHAT : longChatLimit(c.longChat, level, MIN_LONG_CHAT))) return
+  if (before < (plan === 'once' ? MIN_LONG_CHAT : Math.max(longChatLimit(c.longChat, level, MIN_LONG_CHAT), (await sizeAfter($)) * PAYS_FROM))) return
   // First, so the compaction's own turn cannot start another.
   await update($, context, () => 0)
   if (plan === 'once') await update($, compactPlan, () => 'no' as CompactPlan, { lasts: 'transcript' })
@@ -783,7 +833,7 @@ export const register: Register = (on, options) => {
       }
       if (answer !== yes) {
         // Record the model that really runs, so a "yes, go on" after this neither moves nor asks again.
-        d = { ...d, tier: baseline ?? d.tier, declined: true, held: mayAsk ? `you kept ${current}` : `kept ${current}: you said no to ${LABEL[suggested]} in this chat` }
+        d = { ...d, tier: baseline ?? d.tier, declined: true, ...(d.source === 'trial' ? {} : { wanted: { tier: suggested, why: 'you' as const } }), held: mayAsk ? `you kept ${current}` : `kept ${current}: you said no to ${LABEL[suggested]} in this chat` }
       }
       if (answer === no && d.source !== 'trial') await update($, turnedDown, list => (list.includes(suggested) ? list : [...list, suggested]), { lasts: 'transcript' })
       // A dismissed question says nothing; only a real answer is a signal.
@@ -878,6 +928,21 @@ export const register: Register = (on, options) => {
         })
         const names = res.toolUses.flatMap(t => usedName(t.name, t.input) ?? [])
         if (names.length) await update($, usedNames, had => names.reduce((all, name) => ({ ...all, [name]: (all[name] ?? 0) + 1 }), had))
+        // What the call paid for goes to its day; the main chat's calls also to the message they answer.
+        const prompt = res.usage.input_tokens + res.usage.cache_read_input_tokens + res.usage.cache_creation_input_tokens
+        const isMain = e.agentId === undefined
+        const isCompacted = isMain && (await read($, justCompacted))
+        const before = isMain && !isCompacted ? ((await read($, messages)).at(-1)?.ctx ?? 0) : 0
+        const split = splitCost(res.usage.model, res.usage, before)
+        const at = await $.clock.now()
+        await change($, DAYS, prev => addDay(prev, at, split, isMain && actual !== 'other' && prompt >= longFrom(actual))).catch(() => undefined)
+        if (isMain && actual !== 'other') {
+          await update($, messages, list => addCall(list, { id: e.turnId, tier: actual, prompt, usd: split.usd, isCompacted }), { lasts: 'transcript' })
+          if (isCompacted) {
+            await update($, justCompacted, () => false)
+            await change($, AFTER, append(prompt, 20)).catch(() => undefined)
+          }
+        }
         if (e.agentId === undefined) {
           const u = res.usage
           const tokens = u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens + u.output_tokens
@@ -938,6 +1003,7 @@ export const register: Register = (on, options) => {
       // Recording quality never breaks a turn.
     }
     if ((await read($, view)) !== null) await refreshBoard($).catch(() => undefined)
+    else await noteLimits($).catch(() => undefined)
     // Not after a stop or an error: you may want to pick that turn up as it stands.
     if (e.reason === 'answer' && !e.isAborted) await compactIfPlanned($, { longChat: cfg.longChatTokens, warns: cfg.limitWarnings, mayAlways: cfg.offerAlwaysCompact }).catch(() => undefined)
     return res
@@ -946,7 +1012,10 @@ export const register: Register = (on, options) => {
   // Whoever compacts, what the router counted against the old chat is over.
   on('session.compact', async ($, e, next) => {
     const res = await next(e)
-    if (e.agentId === undefined && e.trigger !== 'precompute' && res.skip === undefined) await forgetSize($).catch(() => undefined)
+    if (e.agentId === undefined && e.trigger !== 'precompute' && res.skip === undefined) {
+      await forgetSize($).catch(() => undefined)
+      await update($, justCompacted, () => true).catch(() => undefined)
+    }
     return res
   })
 
@@ -955,6 +1024,8 @@ export const register: Register = (on, options) => {
     if (e.reason === 'clear' || e.reason === 'resume') {
       try {
         await forgetSize($)
+        await update($, messages, () => [], { lasts: 'transcript' })
+        await update($, justCompacted, () => false)
         await update($, compactPlan, () => 'no' as CompactPlan, { lasts: 'transcript' })
         await update($, turnedDown, () => [], { lasts: 'transcript' })
         await update($, alwaysSwitch, () => false, { lasts: 'transcript' })
@@ -1111,7 +1182,8 @@ export const register: Register = (on, options) => {
         board: await read($, board),
         view: page === 'poster' && !cfg.sharePoster ? 'home' : page,
         prefs: await read($, poster),
-        chat: { tokens: await read($, context), model: await read($, answering), limit: cfg.longChatTokens },
+        longAt: cfg.longChatTokens,
+        isOpening: await read($, opening),
         columns: e.props.bodyColumns,
         isFull: e.props.placement === 'full',
         isTerminal: e.surface === 'terminal',

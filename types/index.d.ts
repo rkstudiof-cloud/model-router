@@ -24,6 +24,8 @@ export type Decision = {
   held?: string
   /** Set when the person turned down the suggested switch: `tier` is the model kept, its effort untouched. */
   declined?: boolean
+  /** The model the router would have picked, where another ran: the chat was too big to switch, or you chose. */
+  wanted?: { tier: ModelTier; why: 'size' | 'you' }
 }
 
 export type Forced = { tier: ModelTier; effort: Effort }
@@ -66,13 +68,30 @@ export type DayTotal = { usd: number; calls: number; saved: number }
 /** All-time totals with the last days one by one, by UTC date. */
 export type Lifetime = RouterStats & { days?: Record<string, DayTotal> }
 
-export type PosterPrefs = { theme: 'night' | 'ember' | 'aurora'; headline?: 'saved' | 'spared' | 'calls'; name: string }
+/** One day at API prices, helper agents included, by local date. `reread`, `fresh` and `reply` add up to `usd`; `long` is the re-reading done in long chats. */
+export type DaySplit = { usd: number; calls: number; reread: number; fresh: number; reply: number; long: number }
+
+/** One message of the open chat: what Claude read at its last call for it, and what it came to. `after`: the first call after a compaction. `id`: its turn, on the latest message only. */
+export type ChatMessage = { id?: string; tier: ModelTier; ctx: number; usd: number; calls: number; after?: number }
+
+/** Messages by the model the router would pick and the one that ran. */
+export type Route = { needed: ModelTier; ran: ModelTier; n: number; why?: 'size' | 'you' }
+
+/** A plan limit as the dashboard draws it: its window where it has one, and the readings taken so far. */
+export type BoardLimit = { name: string; used: number; start?: number; end?: number; runsOutAt?: number; curve: [at: number, used: number][] }
+
+export type PosterPrefs = { theme: 'yellow' | 'blue' | 'black'; headline?: 'saved' | 'spared' | 'calls'; name: string }
 
 /** Everything the dashboard draws, read once and kept until it is refreshed. */
 export type Board = {
   at: number
   total: Lifetime
-  limits: { kind: string; name: string; used: number; resetsAt?: number; runsOutAt?: number; level: 'ok' | 'watch' | 'tight' }[]
+  limits: BoardLimit[]
+  days: Record<string, DaySplit>
+  routes: Route[]
+  chat: readonly ChatMessage[]
+  /** What a chat holds right after a compaction, as measured here. */
+  after?: number
   models: { tier: ModelTier; judged: number; corrected: number; passed: number; failed: number }[]
   setup: { base: number; items: { name: string; tokens: number; note?: string }[]; unused: { name: string; tokens: number; days: number }[] } | null
 }
@@ -139,6 +158,7 @@ export type LogEntry = {
   delegate: Delegation
   source: DecisionSource
   reason: string
+  wanted?: { tier: ModelTier; why: 'size' | 'you' }
 }
 
 declare module 'claude-code' {
@@ -158,6 +178,8 @@ declare module 'claude-code' {
       alwaysSwitch: boolean
       context: number
       longChatTold: number
+      messages: Shaped<readonly ChatMessage[]>
+      justCompacted: boolean
       compactPlan: CompactPlan
       compacted: Compacted | null
       answering: string | null
@@ -166,7 +188,8 @@ declare module 'claude-code' {
       lastCheck: 'passed' | 'failed' | null
       board: Shaped<Board | null>
       view: 'home' | 'poster' | null
-      poster: PosterPrefs
+      poster: Shaped<PosterPrefs>
+      opening: boolean
     }
   }
 }

@@ -1,15 +1,5 @@
 // Pure routing logic: no `$`, so the tests can drive it directly.
-import type {
-  Feedback,
-  Signal,
-  Decision,
-  Delegation,
-  Effort,
-  Forced,
-  Lifetime,
-  RouterStats,
-  ModelTier,
-} from '../types'
+import type { ChatMessage, DaySplit, Decision, Delegation, Effort, Feedback, Forced, Lifetime, LogEntry, ModelTier, Route, RouterStats, Signal } from '../types'
 
 export const TIERS: readonly ModelTier[] = ['haiku', 'sonnet', 'opus', 'fable']
 export const rank = (t: ModelTier): number => TIERS.indexOf(t)
@@ -503,7 +493,7 @@ export function decide(input: DecideInput): DecideOutput {
 
   if (isFollowUp(text) && last) {
     return {
-      decision: { ...last, delegate: 'inline', source: 'follow-up', reason: `follow-up, same as before (${last.reason})`, held: undefined, kind: undefined },
+      decision: { ...last, delegate: 'inline', source: 'follow-up', reason: `follow-up, same as before (${last.reason})`, held: undefined, kind: undefined, wanted: undefined },
       failStreak: input.failStreak,
       needsClassifier: false,
       guess,
@@ -589,7 +579,7 @@ export function guardSwitch(d: Decision, running: ModelTier | null, contextToken
   if (rank(d.tier) > rank(running)) return d
   if (turnSaving(running, d.tier, contextTokens, d.effort, ttl).share >= MIN_SHARE) return d
   const k = Math.round(contextTokens / 1000)
-  return { ...d, tier: running, held: `kept ${LABEL[running]}: a switch to ${LABEL[d.tier]} would re-read ~${k}k tokens uncached` }
+  return { ...d, tier: running, wanted: { tier: d.tier, why: 'size' }, held: `kept ${LABEL[running]}: a switch to ${LABEL[d.tier]} would re-read ~${k}k tokens uncached` }
 }
 
 // ---------------------------------------------------------------- long chats
@@ -600,8 +590,21 @@ export function chatCost(model: string, contextTokens: number): { call: number; 
   return { call, turn: call * TURN_STEPS.medium }
 }
 
-/** What a compacted chat holds, and the summary it takes to get there: 171 real compactions, median. */
+/** What a compaction writes anew, and the summary it takes to get there: 171 real compactions, median. */
 export const COMPACTED = 58_000
+/** What is left of the conversation itself. A compacted chat holds this and everything that loads before you type. */
+const KEPT = 45_000
+/** What loads before you type, where nobody has measured it. */
+const SETUP = 75_000
+
+/** Compacting a chat that is hardly bigger than what it would leave costs more than it saves. */
+export const PAYS_FROM = 1.4
+
+/** The size a compacted chat starts from: the middle of those seen here, or what loads anyway and the summary. */
+export function compactedSize(seen: readonly number[] | undefined, setup?: number): number {
+  const list = [...(seen ?? [])].sort((a, b) => a - b)
+  return list[list.length >> 1] ?? (setup || SETUP) + KEPT
+}
 const SUMMARY_OUTPUT = 8_000
 
 /**
@@ -758,6 +761,21 @@ function usd(p: Price, u: Usage): number {
 
 export const estUsd = (model: string, u: Usage): number => usd(priceOf(model, promptOf(u)), u)
 
+/**
+ * What one call paid for: the chat read again, anything new, and the answer. `had` is the prompt of the
+ * call before it: as much of that as had to be stored a second time (after a break, or a switch of model) is re-reading too.
+ */
+export function splitCost(model: string, u: Usage, had: number): { usd: number; reread: number; fresh: number; reply: number } {
+  const p = priceOf(model, promptOf(u))
+  const total = usd(p, u)
+  const wrote = u.cache_creation_input_tokens
+  const again = Math.min(wrote, Math.max(0, had - u.cache_read_input_tokens))
+  const stored = usd(p, { ...u, input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0 })
+  const reread = (u.cache_read_input_tokens * p.read) / 1e6 + (wrote > 0 ? (stored * again) / wrote : 0)
+  const reply = (u.output_tokens * p.output) / 1e6
+  return { usd: total, reread, fresh: Math.max(0, total - reread - reply), reply }
+}
+
 /** The same call had the chat stayed on one model: the `had` tokens it already held come from the cache, not into it. */
 export function asIfStayed(u: Usage, had: number): Usage {
   const back = Math.min(had, u.cache_creation_input_tokens)
@@ -809,9 +827,60 @@ export function addStats(a: RouterStats, b: Partial<RouterStats>): RouterStats {
 
 const KEEP_DAYS = 60
 
+/** 2026-12-23, where the person is. */
+export function dayKey(t: number): string {
+  const d = new Date(t)
+  const two = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`
+}
+
+const cents = (n: number): number => Math.round(n * 1e4) / 1e4
+
+/** Adds one call to its day. */
+export function addDay(prev: unknown, now: number, c: { usd: number; reread: number; fresh: number; reply: number }, isLong: boolean): Record<string, DaySplit> {
+  const days = prev && typeof prev === 'object' ? (prev as Record<string, DaySplit>) : {}
+  const key = dayKey(now)
+  const d = days[key] ?? { usd: 0, calls: 0, reread: 0, fresh: 0, reply: 0, long: 0 }
+  const day: DaySplit = { usd: cents(d.usd + c.usd), calls: d.calls + 1, reread: cents(d.reread + c.reread), fresh: cents(d.fresh + c.fresh), reply: cents(d.reply + c.reply), long: cents(d.long + (isLong ? c.reread : 0)) }
+  return Object.fromEntries(Object.entries({ ...days, [key]: day }).sort(([a], [b]) => (a < b ? -1 : 1)).slice(-KEEP_DAYS))
+}
+
+/** The size from which a chat on this model is long. Haiku's price goes up fivefold past 100k tokens. */
+export const longFrom = (tier: ModelTier, limit = 300_000): number => (tier === 'haiku' ? Math.min(100_000, limit) : limit)
+
+const MESSAGES = 150
+
+/** Adds one model call to the message it was made for. */
+export function addCall(list: readonly ChatMessage[], c: { id: string; tier: ModelTier; prompt: number; usd: number; isCompacted: boolean }): ChatMessage[] {
+  const last = list.at(-1)
+  const mills = (n: number) => Math.round(n * 1e3) / 1e3
+  const after = c.isCompacted ? { after: c.prompt } : {}
+  if (last?.id === c.id) return [...list.slice(0, -1), { ...last, tier: c.tier, ctx: c.prompt, usd: mills(last.usd + c.usd), calls: last.calls + 1, ...after }]
+  // Kept with the chat once a turn: what is done needs no id any more.
+  const done = list.map(({ id: _, ...m }) => m)
+  return [...done, { id: c.id, tier: c.tier, ctx: c.prompt, usd: mills(c.usd), calls: 1, ...after }].slice(-MESSAGES)
+}
+
+const NAMED: Record<string, ModelTier> = { Haiku: 'haiku', Sonnet: 'sonnet', Opus: 'opus', Fable: 'fable' }
+
+/** Where messages went against where the router would have sent them. Entries that do not say are left out. */
+export function routesOf(log: readonly LogEntry[]): Route[] {
+  const out = new Map<string, Route>()
+  for (const e of log) {
+    // Before 0.10.0 the wanted model was only in the reason's words, and only when size held it.
+    const said = e.wanted === undefined ? /^kept \w+: a switch to (\w+) would re-read/.exec(e.reason)?.[1] : undefined
+    if (e.wanted === undefined && said === undefined && /^(you kept|kept) /.test(e.reason)) continue
+    const wanted = e.wanted ?? (said !== undefined && NAMED[said] ? { tier: NAMED[said], why: 'size' as const } : undefined)
+    const route = { needed: wanted?.tier ?? e.tier, ran: e.tier, ...(wanted && wanted.tier !== e.tier ? { why: wanted.why } : {}) }
+    const key = `${route.needed} ${route.ran} ${route.why ?? ''}`
+    out.set(key, { ...route, n: (out.get(key)?.n ?? 0) + 1 })
+  }
+  return [...out.values()]
+}
+
 /** Adds to the totals and to the day's own, keeping the last 60 days. */
 export function addLifetimeStats(prev: Lifetime, delta: Partial<RouterStats>, now: number): Lifetime {
-  const key = new Date(now).toISOString().slice(0, 10)
+  const key = dayKey(now)
   const day = prev.days?.[key] ?? { usd: 0, calls: 0, saved: 0 }
   const calls = delta.steps ? delta.steps.haiku + delta.steps.sonnet + delta.steps.opus + (delta.steps.fable ?? 0) + delta.steps.other : 0
   const saved = (delta.baselineUsd ?? 0) - (delta.estUsd ?? 0) + (delta.chatSavedUsd ?? 0)

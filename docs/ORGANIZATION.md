@@ -14,7 +14,7 @@ What it does when nobody changes a setting, what it stores and sends, how to rol
 
 **Plan limits.** When a 5-hour or weekly limit is nearly used up, or will not last at the person's pace, a notice says so once.
 
-**A dashboard.** `/router dashboard` opens a pane with the person's own costs, limits and models. It opens by itself once, the first time.
+**A dashboard.** `/router dashboard` opens a pane with the person's own plan limits, chat sizes and costs. It opens by itself once, the first time.
 
 **A share card.** The dashboard can turn a person's totals into a picture they may choose to share, for example on LinkedIn. It is made on their computer, holds no messages, file names or project names, and is never sent anywhere by the router. It does show how much they use Claude Code and roughly what it costs. If that should not be public, set `sharePoster` to `false`.
 
@@ -24,7 +24,7 @@ Nothing else happens by default. No message is sized, no model or effort is chan
 
 | | Default | With trial features on |
 |---|---|---|
-| Stored on the person's computer | Counts, token totals, cost estimates per day, how test runs ended, and the names of connectors and skills used with how often. The name typed on a share card | Also the size, model and effort chosen for each message. The first 60 characters of the message only with `keepMessageText` |
+| Stored on the person's computer | Counts, token totals, cost estimates per day, how test runs ended, how full each plan limit has been, how big chats are after compacting, and the names of connectors and skills used with how often. The name typed on a share card. With each chat: the size, model, cost and number of calls of its last 150 messages | Also the size, model and effort chosen for each message. The first 60 characters of the message only with `keepMessageText` |
 | Sent to a model | Nothing extra | `useClassifier`, `judgeReactions` and `suggestFreshChat` send the message and the last 1,500 characters of the reply it answers to Haiku, through the account the session already uses |
 | Sent anywhere else | Nothing | Nothing |
 
