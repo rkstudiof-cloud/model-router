@@ -14,7 +14,7 @@ What it does when nobody changes a setting, what it stores and sends, how to rol
 
 **Plan limits.** When a 5-hour or weekly limit is nearly used up, or will not last at the person's pace, a notice says so once.
 
-**A dashboard.** `/router dashboard` opens a pane with the person's own plan limits, chat sizes and costs. It opens by itself once, the first time.
+**A dashboard.** `/router dashboard` opens a pane with the person's own plan limit, chat size, model use and costs. It opens by itself once, the first time.
 
 **A share card.** The dashboard can turn a person's totals into a picture they may choose to share, for example on LinkedIn. It is made on their computer, holds no messages, file names or project names, and is never sent anywhere by the router. It does show how much they use Claude Code and roughly what it costs. If that should not be public, set `sharePoster` to `false`.
 

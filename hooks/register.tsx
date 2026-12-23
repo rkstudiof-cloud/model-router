@@ -6,6 +6,7 @@ import type {
   ChatMessage,
   CompactPlan,
   Compacted,
+  DashboardView,
   Decision,
   Effort,
   Feedback,
@@ -125,12 +126,10 @@ const freshNo = atom({ plugin: 'model-router', key: 'freshNo' } as const, 0)
 const usedNames = atom({ plugin: 'model-router', key: 'usedNames' } as const, {} as Record<string, number>)
 // How the last test run of this turn ended.
 const lastCheck = atom({ plugin: 'model-router', key: 'lastCheck' } as const, null as 'passed' | 'failed' | null)
-// The dashboard: what it draws, and which of its two pages is open (null: closed).
-const board = atom({ plugin: 'model-router', key: 'board' } as const, null, { shape: 'board-2' })
-const view = atom({ plugin: 'model-router', key: 'view' } as const, null as 'home' | 'poster' | null)
+// The dashboard: what it draws, and which of its pages is open (null: closed).
+const board = atom({ plugin: 'model-router', key: 'board' } as const, null, { shape: 'board-3' })
+const view = atom({ plugin: 'model-router', key: 'view' } as const, null as DashboardView | null)
 const poster = atom({ plugin: 'model-router', key: 'poster' } as const, { theme: 'yellow', name: '' } as PosterPrefs, { shape: 'poster-2' })
-// True for the drawing that opens the dashboard: it moves once, and never again.
-const opening = atom({ plugin: 'model-router', key: 'opening' } as const, false)
 
 // -3: totals under -2 took credit for helper agents Claude ran on cheaper models by itself.
 const LIFETIME = 'lifetime-stats-3'
@@ -428,8 +427,8 @@ async function noteLimits($: EngineInterface): Promise<Readings | undefined> {
   return next
 }
 
-/** Reads everything the dashboard draws. `isOpening`: it is about to be shown for the first time. */
-async function refreshBoard($: EngineInterface, isOpening = false): Promise<void> {
+/** Reads everything the dashboard draws. */
+async function refreshBoard($: EngineInterface): Promise<void> {
   const now = await $.clock.now()
   const readings = await noteLimits($).catch(() => undefined)
   const usage = await $.session.usage({ breakdown: 'summary' })
@@ -442,8 +441,9 @@ async function refreshBoard($: EngineInterface, isOpening = false): Promise<void
   const models = TIERS.map(tier => {
     const mine = list.filter(f => f.tier === tier && !startsInjected(f.snippet))
     const count = (...signals: Feedback['signal'][]) => mine.filter(f => signals.includes(f.signal)).length
-    return { tier, judged: count('accepted', 'correction', 'doubt'), corrected: count('correction'), passed: count('checks-passed'), failed: count('checks-failed') }
-  }).filter(m => m.judged + m.passed + m.failed > 0)
+    // A reply you simply moved on from counts too: leaving those out would make every model look worse.
+    return { tier, replies: count('accepted', 'correction', 'doubt', 'none'), pushed: count('correction') }
+  }).filter(m => m.replies > 0)
   if (b) {
     // Remember since when each connector has been loaded, to tell a new one from an unused one.
     const loaded = loadedConnectors(b)
@@ -455,24 +455,32 @@ async function refreshBoard($: EngineInterface, isOpening = false): Promise<void
     }
   }
   const setup = b ? readSetup(b, used, now) : null
+  const log = ((await $.store.get(LOG)) as LogEntry[] | undefined) ?? []
+  const after = compactedSize((await $.store.get(AFTER)) as number[] | undefined, setup?.base)
+  const { tokens = 0, window } = usage.context
+  const chat = await read($, messages)
+  // Right after a compaction nothing has been read yet: chats here usually start again from `after`.
+  const size = (await read($, justCompacted)) ? Math.min(after, chat.at(-1)?.ctx ?? after) : tokens
   const next: Board = {
     at: now,
     total,
     limits: drawnLimits(readLimits(freshest(usage.rateLimits, readings), now), readings),
     days: ((await $.store.get(DAYS)) as Board['days'] | undefined) ?? {},
-    routes: routesOf(((await $.store.get(LOG)) as LogEntry[] | undefined) ?? []),
-    chat: await read($, messages),
-    after: compactedSize((await $.store.get(AFTER)) as number[] | undefined, setup?.base),
+    routes: routesOf(log),
+    ...(log[0] ? { since: log[0].at } : {}),
+    chat,
+    ...(size > 0 ? { size } : {}),
+    ...(window ? { window } : {}),
+    after,
     models,
     setup,
   }
-  await update($, opening, () => isOpening)
   await update($, board, () => next)
 }
 
-async function openDashboard($: EngineInterface, page: 'home' | 'poster'): Promise<boolean> {
+async function openDashboard($: EngineInterface, page: DashboardView): Promise<boolean> {
   await update($, view, () => page)
-  await refreshBoard($, true)
+  await refreshBoard($)
   const opened = await $.ui.open({ id: PANE, title: 'Model router' })
   return opened.isPlaced
 }
@@ -1183,26 +1191,27 @@ export const register: Register = (on, options) => {
         view: page === 'poster' && !cfg.sharePoster ? 'home' : page,
         prefs: await read($, poster),
         longAt: cfg.longChatTokens,
-        isOpening: await read($, opening),
         columns: e.props.bodyColumns,
         // Measured in the desktop app: 86 cells in 766 pixels.
         cell: e.surface === 'desktop' ? 8.8 : 8,
-        isFull: e.props.placement === 'full',
-        isTerminal: e.surface === 'terminal',
+        surface: e.props.placement === 'widget' ? 'widget' : e.surface,
         canShare: cfg.sharePoster,
         suggests: cfg.suggestModels,
       },
       {
-        refresh: () => refreshBoard($),
         compact: async () => {
           try {
             await $.command.run({ command: 'compact', args: COMPACT_KEEP })
+            await refreshBoard($)
           } catch {
             $.ui.toast('Claude is busy. Try again when the reply is done.')
           }
         },
-        view: v => update($, view, () => v),
-        full: () => $.ui.open({ id: PANE, title: 'Model router', placement: 'full' }),
+        // There is no refresh to press: every page opens on fresh numbers, and each reply brings new ones.
+        view: async v => {
+          await update($, view, () => v)
+          await refreshBoard($).catch(() => undefined)
+        },
         prefs: async p => {
           const next = { ...(await read($, poster)), ...p }
           await update($, poster, () => next)

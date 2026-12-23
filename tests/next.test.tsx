@@ -377,22 +377,55 @@ test('the dashboard opens once by itself, then on request, on every surface', as
   await $.session.start(START)
   expect(w.opened).toEqual(['model-router'])
   await turn($, w, 't1', 400_000)
+  // Ten calls a message, as real work has: with one or two, compacting would not pay for itself.
+  for (let i = 1; i < 10; i++) await step($, 't1', i, OPUS)
   const said = await command($, 'dashboard')
   expect(said.text).toMatch(/dashboard is open/)
   const ui = await pane($, 'terminal')
-  expect((await ui.find({ type: 'Text', text: /This chat is carrying/ }))?.text).toMatch(/401k tokens/)
-  expect((await ui.find({ type: 'Text', text: /Weekly limit: / }))?.text).toMatch(/50% used\. Runs out .* around /)
+  expect((await ui.find({ type: 'Text', text: /This chat holds/ }))?.text).toMatch(/400k tokens, which is long/)
+  expect((await ui.find({ type: 'Text', text: /Weekly limit: / }))?.text).toMatch(/50% used\. Runs out .* around\s/)
   await ui.unmount()
   for (const bodyColumns of [50, 140]) {
     const app = await $.ui.mount({ plugin: 'model-router', surface: 'desktop', component: 'Pane', requestId: 'model-router', props: { ...PANE, bodyColumns, placement: 'dock' } } as never)
     const drawings = (await app.findAll({ type: 'Svg' })) as unknown as { props: { alt: string; source: string } }[]
-    expect(drawings.length).toBe(2)
-    expect(drawings[0]!.props.alt).toMatch(/Weekly limit: 50% used/)
-    expect(drawings[1]!.props.alt).toMatch(/This chat is carrying 401k tokens.*Re-reading chats is \d+% of your usage/)
+    // Share, the limit, the chat, the models and the days: each a button of its own.
+    expect(drawings.map(x => x.props.alt.split(/[.:]/)[0])).toEqual(['Share', 'Weekly limit', 'This chat holds 400k tokens, which is long', 'Models', 'Usage today'])
     for (const c of drawings) expect(c.props.source.length < 131_072).toBe(true)
-    expect(await app.find({ key: 'compact' } as never)).toBeDefined()
+    for (const key of ['poster', 'limit', 'chat', 'compact', 'models', 'week']) expect(await app.find({ key } as never)).toBeDefined()
     await app.unmount()
   }
+})
+
+test('each card opens its page and leads back, and compacting shows at once', async ($, on) => {
+  const w: World = { model: OPUS, contextTokens: 400_000, compact: 2, now: NOW, limits: [{ kind: 'seven_day', percentUsed: 50, resetsAt: iso(NOW + 5 * DAY) }], disk: { 'lifetime-stats-3': TOTALS } }
+  world(on, w, [], [])
+  await $.session.start(START)
+  await turn($, w, 't1', 400_000)
+  for (let i = 1; i < 10; i++) await step($, 't1', i, OPUS)
+  await command($, 'dashboard')
+  const app = await $.ui.mount({ plugin: 'model-router', surface: 'desktop', component: 'Pane', requestId: 'model-router', props: { ...PANE, placement: 'dock' } } as never)
+  const alts = async () => ((await app.findAll({ type: 'Svg' })) as unknown as { props: { alt: string } }[]).map(x => x.props.alt).join(' | ')
+  for (const [key, says] of [['limit', /^Weekly limit: Runs out/], ['chat', /^This chat is long/], ['models', /^Models show here after/], ['week', /^Your first days.*Last 7 days/]] as const) {
+    await app.press({ key })
+    expect(await alts()).toMatch(says)
+    await app.press({ key: 'home' })
+    expect(await alts()).toMatch(/Usage today/)
+  }
+  await app.press({ key: 'week' })
+  await app.press({ key: 'month' })
+  expect(await alts()).toMatch(/at API prices/)
+  await app.press({ key: 'home' })
+  w.contextTokens = 130_000
+  await app.press({ key: 'compact' })
+  expect(w.commands?.length).toBe(1)
+  expect(await alts()).toMatch(/This chat holds 130k tokens, a good size/)
+  expect(await app.find({ key: 'compact' } as never)).toBeUndefined()
+  await app.unmount()
+  // Minimized it is one glance, with nothing to press.
+  const small = await $.ui.mount({ plugin: 'model-router', surface: 'desktop', component: 'Pane', requestId: 'model-router', props: { ...PANE, bodyColumns: 36, placement: 'widget' } } as never)
+  expect((await small.findAll({ type: 'Svg' })).length).toBe(1)
+  expect((await small.findAll({ type: 'Button' })).length).toBe(0)
+  await small.unmount()
 })
 
 test('the poster is chosen, named, written to disk and opened, with nothing private in it', async ($, on) => {
@@ -490,11 +523,12 @@ test('every drawing says how big it is, and fits its pane', async ($, on) => {
   type Drawn = { props: { source: string; width?: number; height?: number } }
   for (const surface of ['desktop', 'vscode', 'mobile'] as const)
     for (const bodyColumns of [42, 86, 200]) {
-      for (const page of ['dashboard', 'poster']) {
-        await command($, page)
+      for (const page of ['dashboard', 'limit', 'chat', 'models', 'week', 'poster']) {
+        await command($, page === 'poster' ? page : 'dashboard')
         const ui = await $.ui.mount({ plugin: 'model-router', surface, component: 'Pane', requestId: 'model-router', props: { ...PANE, bodyColumns, placement: 'dock' } } as never)
+        if (!['dashboard', 'poster'].includes(page)) await ui.press({ key: page })
         const drawn = (await ui.findAll({ type: 'Svg' })) as unknown as Drawn[]
-        expect(drawn.length).toBe(page === 'poster' ? 1 : 2)
+        if (['dashboard', 'poster'].includes(page)) expect(drawn.length).toBe(page === 'poster' ? 1 : surface === 'desktop' ? 5 : 4)
         for (const { props } of drawn) {
           const [, w, h] = /^<svg [^>]*?width="([\d.]+)" height="([\d.]+)"/.exec(props.source.replace(/viewBox="[^"]*" /, '')) ?? []
           const [, vw, vh] = /viewBox="0 0 ([\d.]+) ([\d.]+)"/.exec(props.source) ?? []
@@ -502,7 +536,9 @@ test('every drawing says how big it is, and fits its pane', async ($, on) => {
           // Without a height of its own an app draws it 150 pixels high.
           const width = props.width ?? Number(w)
           expect(Math.abs(props.height! / width - Number(h) / Number(w)) < 0.01).toBe(true)
-          expect(width <= Math.max(340, bodyColumns * 8.9)).toBe(true)
+          expect(width <= Math.max(300, bodyColumns * 8.9)).toBe(true)
+          // Each drawing is as wide as it was drawn for: text would come out small, or large.
+          expect(Math.abs(width - Number(w)) < 1 || page === 'poster').toBe(true)
         }
         await ui.unmount()
       }

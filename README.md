@@ -41,13 +41,12 @@ In the desktop app, where `/plugin` does not run: click + next to the prompt box
 
 <img src="docs/dashboard.jpg" alt="The dashboard, with made-up numbers" width="720">
 
-`/router dashboard` opens a pane inside Claude; *Full window* gives it the whole screen. It opens by itself once, the first time. In a terminal the same findings are drawn as text and bars.
+`/router dashboard` opens a pane inside Claude: one page to read at a glance, and a page of detail behind each part of it. Click a card to open it. The numbers renew after every reply. It opens by itself once, the first time. In a terminal the same findings are written out as text and bars.
 
-- **Your plan limit**, and when it runs out at this pace. The top stays plain while all is well, turns yellow when a limit won't last, and red when it is nearly gone. Without a plan limit your cost leads instead.
-- **This chat**, a bar for each message, as tall as what Claude had to re-read. Point at one to read it. When the chat is long it shows what the next messages cost as it is, and compacted.
-- **Which model ran what.** With suggestions on: how many messages a cheaper model could have taken, and why it didn't.
-- **Where your usage goes**: re-reading, new material and replies, by day.
-- **What loads before you type**, and how often you corrected each model.
+- **Your plan limit** as a ring, when it runs out at this pace, and what would help. The mark is where an even pace would be by now. Green lasts until it resets, yellow won't, red is nearly gone. Without a plan limit your cost for the day leads instead.
+- **This chat** as a storage bar: what loads before you type, the conversation, and what is free. Past the size where a chat counts as long it turns yellow, and when compacting would pay off there is a button for it. Behind it: every message, and what fills the chat.
+- **Models.** With suggestions on: how many messages looked right for a cheaper model, why they stayed where they were, and how many replies you pushed back on.
+- **Usage today** against your usual day. Behind it: a week or a month by day, and how much of it is re-reading, new material and replies.
 
 Dollars are estimates at API prices, not a bill.
 

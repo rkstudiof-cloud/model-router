@@ -2,9 +2,9 @@ import { describe, expect, test } from 'claude-code/testing'
 
 import type { Board, ChatMessage, LogEntry } from '../types'
 import { addReadings, drawnLimits, freshest, readLimits } from '../hooks/limits'
-import { drawPage, outlook } from '../hooks/page'
+import { around, drawDetail, drawHome, drawUsageHead, findings, offers, outlook, saving, today, wrap } from '../hooks/page'
+import type { Detail } from '../hooks/page'
 import { addCall, addDay, compactedSize, dayKey, estUsd, routesOf, splitCost } from '../hooks/route'
-import { wrap } from '../hooks/sign'
 import { command, step, submit, turn, world } from './world'
 import type { World } from './world'
 
@@ -106,99 +106,151 @@ const days = (n: number): Board['days'] => Object.fromEntries(Array.from({ lengt
 const setup: Board['setup'] = { base: 63_000, items: [{ name: 'MCP tools', tokens: 40_000 }, { name: 'System <tools>', tokens: 23_000 }], unused: [{ name: 'Old "one"', tokens: 6000, days: 20 }] }
 const board = (o: Partial<Board> = {}): Board => ({ at: NOW, total: {} as Board['total'], limits: [], days: days(30), routes: [], chat: chat(40), after: 136_000, models: [], setup, ...o })
 const week = (used: number, daysLeft: number, points: [number, number][] = []) => drawnLimits(readLimits([{ kind: 'seven_day', percentUsed: used, resetsAt: iso(NOW + daysLeft * DAY) }], NOW), points.length ? { seven_day: { resetsAt: NOW + daysLeft * DAY, points } } : undefined)
-const said = (b: Board, longAt = 300_000) => drawPage(b, { width: 1120, longAt }).findings.map(x => `${x.says}. ${x.why}`).join(' ')
+const AT = { width: 734, longAt: 300_000 }
+const said = (b: Board, longAt = 300_000) => findings(b, longAt).map(x => `${x.says}. ${x.why}`).join(' ')
+const page = (b: Board, to: Detail, o = AT) => { const d = drawDetail(b, to, o); return { ...d, text: [...d.svg.matchAll(/>([^<>]+)</g)].map(m => m[1]).join(' ') } }
+const long = (o: Partial<Board> = {}) => board({ chat: chat(60), size: 690_000, window: 1_000_000, ...o })
 
 describe('the dashboard', () => {
   test('says how a limit stands, and forecasts only from a pace', () => {
     const state = (used: number, left: number) => outlook(week(used, left)[0]!, NOW).state
     expect([state(38, 6), state(38, 3), state(92, 0.1), state(94, 2), state(100, 2), state(6, 6.95), state(12, 6)]).toEqual(['short', 'fine', 'close', 'short', 'spent', 'early', 'fine'])
-    expect(said(board({ limits: week(100, 2) }))).toMatch(/100% used\. Used up\. Back /)
-    expect(said(board({ limits: week(92, 0.1) }))).toMatch(/resets first/)
+    expect(said(board({ limits: week(100, 2) }))).toMatch(/100% used\. Used up\. It is back /)
+    expect(said(board({ limits: week(92, 0.1) }))).toMatch(/Nearly used up\. But it resets first/)
+    expect(said(board({ limits: week(38, 6) }))).toMatch(/Runs out .* around\s.*At this pace, \d+ days before it resets/)
+    // Never full before it is full.
+    expect(said(board({ limits: week(99.7, 2) }))).toMatch(/99% used\. Runs out/)
+  })
+  test('tells the time on this clock, whatever its distance from UTC', () => {
+    const at = (h: number, m: number) => new Date(2026, 11, 24, h, m).getTime(), now = new Date(2026, 11, 23, 12, 13).getTime()
+    expect([at(11, 35), at(11, 25), at(23, 40), at(15, 30)].map(t => around(t, now).replace(/\u00a0/g, ' '))).toEqual(['tomorrow around noon', 'tomorrow around 11 am', 'Friday around midnight', 'tomorrow around 4 pm'])
+  })
+  test('counts a short limit in hours, and a limit without a window by how full it is', () => {
+    const five = { name: '5-hour limit', used: 71, start: NOW - 2 * HOUR, end: NOW + 3 * HOUR, runsOutAt: NOW + 0.8 * HOUR, curve: [] as [number, number][] }
+    expect(said(board({ limits: [five] }))).toMatch(/At this pace, 2 hours before it resets (today|tomorrow) at/)
+    const spend = board({ limits: [{ name: 'Spend limit', used: 55, curve: [] }] })
+    expect(said(spend)).toMatch(/Spend limit: 55% used\. Room left/)
+    expect(page(spend, 'limit').text).toMatch(/Used 55%/)
+    expect(page(spend, 'limit').text).not.toMatch(/pace|Resets/)
   })
   test('leads with the limit in trouble and lists the others', () => {
     const limits = [...week(20, 3), { name: '5-hour limit', used: 80, start: NOW - 2 * HOUR, end: NOW + 3 * HOUR, runsOutAt: NOW + HOUR / 2, curve: [] as [number, number][] }, { name: 'Spend limit', used: 55, curve: [] as [number, number][] }]
-    const p = drawPage(board({ limits }), { width: 1120, longAt: 300_000 })
-    expect(p.findings[0]!.says).toMatch(/^5-hour limit: 80% used\. Runs out /)
-    expect(p.findings[0]!.why).toMatch(/Spend limit: 55% used\. Weekly limit: 20% used\./)
-    // No window, no pace: only how full it is.
-    expect(said(board({ limits: [limits[2]!] }))).toMatch(/Spend limit: 55% used\. Room left/)
+    const [first] = findings(board({ limits }), 300_000)
+    expect(first!.says).toMatch(/^5-hour limit: 80% used\. Runs out /)
+    expect(first!.why).toMatch(/Weekly limit: 20% used\. Spend limit: 55% used\./)
+    expect(page(board({ limits }), 'limit').text).toMatch(/Weekly limit 20% used Spend limit 55% used/)
   })
-  test('marks the stretch it did not watch', () => {
-    const dotted = /before the router was watching/
-    expect(drawPage(board({ limits: week(38, 6) }), { width: 460, longAt: 300_000 }).top).toMatch(dotted)
-    expect(drawPage(board({ limits: week(38, 6, [[NOW - DAY + HOUR, 1], [NOW - HOUR, 30]]) }), { width: 460, longAt: 300_000 }).top).not.toMatch(dotted)
+  test('says what helps when a limit will not last, and offers nothing once it is spent', () => {
+    const routes: Board['routes'] = [{ needed: 'opus', ran: 'opus', n: 20 }, { needed: 'sonnet', ran: 'opus', n: 9, why: 'size' }]
+    expect(said(long({ limits: week(47, 6.1) }))).toMatch(/A shorter chat will make it last longer/)
+    expect(said(board({ limits: week(47, 6.1), chat: chat(3), size: 120_000, routes }))).toMatch(/Start small jobs in a new chat/)
+    expect(said(board({ limits: week(38, 3), routes }))).not.toMatch(/Start small jobs|last longer/)
+    expect(offers(long({ limits: week(47, 6.1) }), 300_000)).toBe(true)
+    expect(offers(long({ limits: week(100, 2) }), 300_000)).toBe(false)
+  })
+  test('marks the stretch it did not watch, and explains dots only where there are some', () => {
+    const watched: [number, number][] = [[NOW - DAY + HOUR, 1], [NOW - HOUR, 30]]
+    expect(page(board({ limits: week(38, 6) }), 'limit').text).toMatch(/Dots are estimates: before the router/)
+    expect(page(board({ limits: week(38, 6, watched) }), 'limit').text).toMatch(/Dots are an estimate, if this pace holds/)
+    expect(page(board({ limits: week(38, 3, [[NOW - 4 * DAY + HOUR, 1], [NOW - HOUR, 37]]) }), 'limit').text).not.toMatch(/Dots/)
   })
   test('without a plan limit the money leads, and nobody is told what a plan does not bill', () => {
-    expect(said(board())).toMatch(/^\$100 today, at API prices/)
-    expect(said(board())).not.toMatch(/bill/)
-    expect(said(board({ limits: week(20, 3) }))).toMatch(/Your plan does not bill you this/)
+    const { hero, usage } = drawHome(board(), AT)
+    expect([hero.to, hero.says, usage]).toEqual(['week', '$100 today', undefined])
+    expect(page(board(), 'week').text).not.toMatch(/bill/)
+    expect(page(board({ limits: week(20, 3) }), 'week').text).toMatch(/Your plan does not bill you this/)
+    expect(drawHome(long(), AT).chat.why).toMatch(/each message costs less/)
   })
-  test('offers the compacting sum only where it pays, whatever the width', () => {
-    const long = board({ chat: chat(60) })
-    const sums = [460, 1120].map(width => /as is: about (\$\d+)[^]*Compacted first: about (\$\d+)/.exec(drawPage(long, { width, longAt: 300_000 }).rest)?.slice(1))
-    expect(sums[0]).toBeDefined()
-    expect(sums[0]).toEqual(sums[1])
-    expect(drawPage(board({ chat: chat(3, 'opus', 310_000, 0) , after: 300_000 }), { width: 1120, longAt: 300_000 }).rest).not.toMatch(/Compacted first/)
-    expect(drawPage(long, { width: 1120, longAt: 300_000 }).isLong).toBe(true)
-    expect(drawPage(board({ chat: chat(5) }), { width: 1120, longAt: 300_000 }).isLong).toBe(false)
+  test('the usual day is the middle one, not the average a few huge days pull up', () => {
+    const odd = { ...days(10), [dayKey(NOW - 3 * DAY)]: { ...days(1)[dayKey(NOW)]!, usd: 5000 }, [dayKey(NOW)]: { ...days(1)[dayKey(NOW)]!, usd: 250 } }
+    const b = board({ days: odd, limits: week(20, 3) })
+    expect(today(b)).toEqual({ usd: 250, usual: 100, known: 9, times: 2.5 })
+    expect(said(b)).toMatch(/Usage today: 2\.5× a usual day already/)
+    expect(drawUsageHead(b, AT).says).toBe('Today is already 2.5 times a usual day')
+    expect(drawUsageHead(board({ days: days(2) }), AT).says).toBe('Your first days with the router')
+    // Two days are no pattern.
+    expect(said(board({ days: days(2), limits: week(20, 3) }))).not.toMatch(/usual/)
   })
-  test('leaves no room for a forecast it does not draw', () => {
-    const short = board({ chat: chat(6, 'opus', 100_000, 53_000).map(m => ({ ...m, calls: 1 })) })
-    const p = drawPage(short, { width: 1120, longAt: 300_000 })
-    expect(p.isLong).toBe(true)
-    expect(p.rest).not.toMatch(/Compacted first|>600k<|>900k</)
+  test('offers to compact only where it pays, whatever the width', () => {
+    for (const width of [340, 734, 860]) expect(drawHome(long(), { width, longAt: 300_000 }).chat.offerH > 40).toBe(true)
+    expect(saving({ ...long(), longAt: 300_000, theme: 'auto' })).toBeGreaterThan(40)
+    expect(page(long(), 'chat').text).toMatch(/Compacting now would cut that by/)
+    // Hardly smaller afterwards, or not long at all.
+    expect(offers(board({ chat: chat(3, 'opus', 310_000, 0), after: 300_000 }), 300_000)).toBe(false)
+    expect(offers(board({ chat: chat(5) }), 300_000)).toBe(false)
+  })
+  test('shows what fills the chat, in plain words, and never less than nothing', () => {
+    const t = page(long({ setup: { base: 63_000, items: [{ name: 'MCP tools', tokens: 19_000 }, { name: 'System tools', tokens: 16_000 }, { name: 'MCP server instructions', tokens: 6000 }, { name: 'System prompt', tokens: 12_000 }], unused: setup!.unused } }), 'chat').text
+    expect(t).toMatch(/Conversation 627k/)
+    expect(t).toMatch(/Tools and connectors 41k/)
+    expect(t).toMatch(/Claude&#39;s own instructions 12k/)
+    expect(t).toMatch(/Everything else 10k/)
+    expect(t).toMatch(/Not used in weeks: Old &quot;one&quot; \(6k\)/)
+    const over = drawHome(long({ size: 1_200_000 }), AT).chat.svg
+    expect(over).toMatch(/>Full /)
+    expect(over).not.toMatch(/-200/)
+    // Smaller than its setup: the parts would not add up, so they are left out.
+    expect(drawHome(board({ size: 40_000 }), AT).chat.svg).not.toMatch(/Setup/)
   })
   test('counts a Haiku chat as long from 100k, where its price goes up', () => {
-    expect(said(board({ chat: chat(5, 'haiku', 120_000, 1000) }))).toMatch(/carrying 124k tokens/)
-    expect(said(board({ chat: chat(5, 'sonnet', 120_000, 1000) }))).toMatch(/good size at 124k tokens/)
+    expect(said(board({ chat: chat(5, 'haiku', 120_000, 1000) }))).toMatch(/holds 124k tokens, which is long/)
+    expect(said(board({ chat: chat(5, 'sonnet', 120_000, 1000) }))).toMatch(/holds 124k tokens, a good size/)
   })
   test('gives the reason a model was kept only as far as it is known', () => {
-    const routes: Board['routes'] = [{ needed: 'opus', ran: 'opus', n: 20 }, { needed: 'sonnet', ran: 'opus', n: 9, why: 'size' }]
-    expect(said(board({ routes }))).toMatch(/9 of your last 29 messages could have used a cheaper model\. The router kept them on Opus because the chat was too big/)
-    expect(said(board({ routes: [...routes, { needed: 'haiku', ran: 'opus', n: 3, why: 'you' }] }))).toMatch(/12 of your last 32.*9 stayed on Opus.*You chose the rest/)
-    expect(said(board({ routes: [{ needed: 'opus', ran: 'sonnet', n: 12, why: 'you' }] }))).toMatch(/12 of your last 12 messages may have needed a stronger model/)
-    expect(said(board({ routes: [{ needed: 'opus', ran: 'opus', n: 12 }] }))).toMatch(/all ran on the model the router picked/)
+    const routes: Board['routes'] = [{ needed: 'opus', ran: 'opus', n: 20 }, { needed: 'sonnet', ran: 'opus', n: 9, why: 'size' }], of = (r: Board['routes']) => page(board({ routes: r, since: NOW - 4 * DAY }), 'models')
+    expect(said(board({ routes }))).toMatch(/9 of 29 messages looked right for a cheaper model/)
+    expect(of(routes).why).toMatch(/^They stayed on Opus because switching/)
+    expect(of(routes).text).toMatch(/29 messages since .*its best guess/)
+    expect(of([...routes, { needed: 'haiku', ran: 'opus', n: 3, why: 'you' }]).why).toMatch(/^You chose the bigger model for 3\. The other 9 stayed on Opus/)
+    expect(of([{ needed: 'haiku', ran: 'opus', n: 30, why: 'you' }]).why).toBe('You chose the bigger model for these.')
+    expect(of([{ needed: 'opus', ran: 'sonnet', n: 12, why: 'you' }]).says).toBe('12 messages looked too hard for the model that ran')
+    expect(said(board({ routes: [{ needed: 'opus', ran: 'sonnet', n: 12, why: 'you' }] }))).toMatch(/12 of 12 messages looked too hard/)
+    expect(of([{ needed: 'opus', ran: 'opus', n: 12 }]).says).toMatch(/ran on the model the router picked/)
+    expect(said(board({ routes: [{ needed: 'opus', ran: 'opus', n: 12 }] }))).toMatch(/All 12 messages ran on the model the router picked/)
     // A handful of messages is no picture.
     expect(said(board({ routes: [{ needed: 'opus', ran: 'opus', n: 4 }] }))).not.toMatch(/messages/)
   })
-  test('holds back a score until there are enough replies', () => {
-    const m = (judged: number) => board({ models: [{ tier: 'opus', judged, corrected: 9, passed: 0, failed: 0 }] })
-    expect(said(m(29))).not.toMatch(/corrected/)
-    expect(said(m(30))).toMatch(/You corrected Opus on about 30% of replies/)
+  test('holds back a share of replies until there are enough, and says how it was read', () => {
+    const m = (replies: number) => page(board({ models: [{ tier: 'opus', replies, pushed: 9 }] }), 'models').text
+    expect(m(29)).not.toMatch(/pushed back/)
+    expect(m(90)).toMatch(/Replies you pushed back on Opus 10% .*can be wrong/)
   })
-  test('starts with a welcome, not with zeros, and says since when it counts', () => {
+  test('starts with a welcome, not with zeros', () => {
     const fresh = said(board({ chat: [], days: {}, setup: null }))
     expect(fresh).toMatch(/^Send a message and this page starts to fill/)
     expect(fresh).not.toMatch(/\$0|0%/)
-    expect(said(board({ days: days(1) }))).toMatch(/Today at API prices/)
-    expect(drawPage(board({ days: days(1), limits: week(20, 3) }), { width: 1120, longAt: 0 }).rest.match(/>Today</g)?.length).toBe(1)
-    expect(said(board({ days: days(4) }))).toMatch(/Since Dec \d+ at API prices/)
-    expect(said(board({ days: days(30) }))).toMatch(/Last 30 days at API prices/)
+    // What loads by itself is no chat yet.
+    expect(said(board({ chat: [], size: 63_000 }))).toMatch(/This chat is just starting/)
+    expect(page(board({ days: days(4) }), 'month').text).toMatch(/Last 7 days/)
+    expect(page(board({ days: days(12) }), 'month').text).toMatch(/Last 12 days/)
+    expect(page(board({ days: days(30) }), 'month').text).toMatch(/Last 30 days/)
   })
-  test('is sound to draw in every state: no broken numbers, no script, small enough, its two ids apart', () => {
+  test('is sound to draw in every state: no broken numbers, no script, small enough, its ids apart, its amounts still', () => {
     const states = [
-      board(), board({ limits: week(38, 6) }), board({ limits: week(100, 2), chat: [] }), board({ limits: week(0, 6.99), days: {}, chat: [], setup: null }),
+      board(), long(), board({ limits: week(38, 6) }), board({ limits: week(100, 2), chat: [] }), board({ limits: week(0, 6.99), days: {}, chat: [], setup: null }), long({ limits: week(47, 6.1) }),
+      board({ limits: [{ name: 'Monthly spend limit for the whole organization & more', used: 140, curve: [] }] }),
       board({ chat: chat(150), routes: (['fable', 'opus', 'sonnet', 'haiku'] as const).flatMap(needed => (['fable', 'opus', 'sonnet', 'haiku'] as const).map(ran => ({ needed, ran, n: 1 }))) }),
-      board({ chat: chat(1), days: days(1), models: [{ tier: 'fable', judged: 40, corrected: 0, passed: 30, failed: 1 }] }), board({ setup: { base: 0, items: [], unused: [] } }),
-      board({ chat: chat(2, 'fable', 0, 0) }),
+      board({ chat: chat(1), days: days(1), models: [{ tier: 'fable', replies: 1040, pushed: 0 }] }), board({ setup: { base: 0, items: [], unused: [] } }),
+      board({ chat: chat(2, 'fable', 0, 0) }), long({ size: 5_000_000 }),
     ]
     for (const b of states)
-      for (const width of [340, 460, 859, 860, 1180])
+      for (const width of [300, 340, 390, 460, 599, 600, 734, 860])
         for (const longAt of [0, 300_000]) {
-          const p = drawPage(b, { width, longAt, moves: true })
-          for (const svg of [p.top, p.rest]) {
-            expect(svg.length < 131_072).toBe(true)
-            expect(svg).not.toMatch(/NaN|undefined|Infinity|null|<script|<image|foreignObject| on\w+=|width="-|height="-/)
+          const o = { width, longAt }, home = drawHome(b, o)
+          for (const d of [home.hero, home.chat, home.models, ...(home.usage ? [home.usage] : []), drawUsageHead(b, o), ...(['limit', 'chat', 'models', 'week', 'month'] as const).map(p => drawDetail(b, p, o))]) {
+            expect(d.svg.length < 131_072).toBe(true)
+            expect(d.h > 0).toBe(true)
+            expect(d.says.length > 0).toBe(true)
+            expect(d.says + d.why).not.toMatch(/NaN|undefined|null/)
+            expect(d.svg).not.toMatch(/NaN|undefined|Infinity|null|<script|<image|foreignObject| on\w+=|width="-|height="-|@keyframes|<animate/)
+            const ids = [...d.svg.matchAll(/ id="([^"]+)"/g)].map(m => m[1])
+            expect(new Set(ids).size).toBe(ids.length)
           }
-          const ids = [...(p.top + p.rest).matchAll(/ id="([^"]+)"/g)].map(m => m[1])
-          expect(new Set(ids).size).toBe(ids.length)
-          expect(p.findings.length > 0).toBe(true)
         }
-    expect(drawPage(board(), { width: 460, longAt: 0 }).rest).toMatch(/Old &quot;one&quot;/)
   })
   test('leaves no word alone on the last line of a headline', () => {
     for (const width of [300, 420, 700]) {
-      const out = wrap('155 of your last 300 messages could have used a cheaper model', 27, width, true)
+      const out = wrap('155 of your last 300 messages could have used a cheaper model', 28, width, 700)
       expect(out.length === 1 || out.at(-1)!.includes(' ')).toBe(true)
     }
   })
@@ -221,20 +273,23 @@ test('the records behind the page are kept as the chat goes', async ($, on) => {
   expect(w.disk!['after-compact-1']).toEqual([140_000])
   await command($, 'dashboard')
   const app = await $.ui.mount({ plugin: 'model-router', surface: 'desktop', component: 'Pane', requestId: 'model-router', props: { title: 'Model router', isFocused: false, bodyColumns: 140, scroll: { offset: 0, bodyRows: 40 }, view: {}, placement: 'dock' } } as never)
-  const rest = async () => ((await app.findAll({ type: 'Svg' })) as unknown as { props: { source: string } }[])[1]!.props.source
-  expect(await rest()).toMatch(/Message 3: 151k tokens on Opus/)
-  expect(await rest()).toMatch(/>Compacted</)
-  // It moves as it opens, and never again.
-  expect(await rest()).toMatch(/@keyframes/)
+  const drawn = async (ui: typeof app) => ((await ui.findAll({ type: 'Svg' })) as unknown as { props: { source: string } }[]).map(x => x.props.source).join('')
+  await app.press({ key: 'chat' })
+  expect(await drawn(app)).toMatch(/Message 3: 151k tokens on Opus/)
+  expect(await drawn(app)).toMatch(/>Compacted</)
+  // The open page follows the chat by itself.
   await turn($, w, 't4', 160_000)
-  expect(await rest()).toMatch(/Message 4: 161k/)
-  expect(await rest()).not.toMatch(/@keyframes/)
+  expect(await drawn(app)).toMatch(/Message 4: 161k/)
+  await app.press({ key: 'home' })
+  expect(await drawn(app)).not.toMatch(/Message 4/)
   await app.unmount()
   await $.session.end({ reason: 'clear', sessionId: 's1' } as never)
   await turn($, w, 't5', 20_000)
   await command($, 'dashboard')
   const next = await $.ui.mount({ plugin: 'model-router', surface: 'desktop', component: 'Pane', requestId: 'model-router', props: { title: 'Model router', isFocused: false, bodyColumns: 140, scroll: { offset: 0, bodyRows: 40 }, view: {}, placement: 'dock' } } as never)
-  expect(((await next.findAll({ type: 'Svg' })) as unknown as { props: { source: string } }[])[1]!.props.source).not.toMatch(/Message 2:/)
+  await next.press({ key: 'chat' })
+  expect(await drawn(next)).toMatch(/20k|21k/)
+  expect(await drawn(next)).not.toMatch(/Message by message|Message 2:/)
   await next.unmount()
 })
 

@@ -82,6 +82,9 @@ export type BoardLimit = { name: string; used: number; start?: number; end?: num
 
 export type PosterPrefs = { theme: 'yellow' | 'blue' | 'black'; headline?: 'saved' | 'spared' | 'calls'; name: string }
 
+/** The pages of the dashboard: the summary, what is behind each part of it, and the share card. */
+export type DashboardView = 'home' | 'limit' | 'chat' | 'models' | 'week' | 'month' | 'poster'
+
 /** Everything the dashboard draws, read once and kept until it is refreshed. */
 export type Board = {
   at: number
@@ -89,10 +92,16 @@ export type Board = {
   limits: BoardLimit[]
   days: Record<string, DaySplit>
   routes: Route[]
+  /** When the oldest message counted in `routes` was sent. */
+  since?: number
   chat: readonly ChatMessage[]
+  /** What the open chat holds now, and what fits. */
+  size?: number
+  window?: number
   /** What a chat holds right after a compaction, as measured here. */
   after?: number
-  models: { tier: ModelTier; judged: number; corrected: number; passed: number; failed: number }[]
+  /** Replies the router read a reaction to, `none` included, and those you pushed back on. */
+  models: { tier: ModelTier; replies: number; pushed: number }[]
   setup: { base: number; items: { name: string; tokens: number; note?: string }[]; unused: { name: string; tokens: number; days: number }[] } | null
 }
 
@@ -187,9 +196,8 @@ declare module 'claude-code' {
       usedNames: Record<string, number>
       lastCheck: 'passed' | 'failed' | null
       board: Shaped<Board | null>
-      view: 'home' | 'poster' | null
+      view: DashboardView | null
       poster: Shaped<PosterPrefs>
-      opening: boolean
     }
   }
 }

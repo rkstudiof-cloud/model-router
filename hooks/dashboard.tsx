@@ -1,36 +1,32 @@
-// The dashboard's drawing: from what was read to a tree. No `$` here; presses go back through `act`.
-import type { ElementTable } from 'claude-code'
+// The dashboard's tree: the drawings, and the app's own buttons around them. No `$` here; presses go back through `act`.
+import type { ElementTable, RenderNode } from 'claude-code'
 
-import type { Board, PosterPrefs } from '../types'
-import { drawPage } from './page'
+import type { Board, DashboardView, PosterPrefs } from '../types'
+import { drawDetail, drawHome, drawUsageHead, findings, offers } from './page'
+import type { Detail, Drawn } from './page'
 import { MOODS, headlines, isMood, posterSvg } from './poster'
 import type { Results } from './poster'
 
 export const PANE = 'model-router'
 
 export type Act = {
-  refresh: () => unknown
   compact: () => unknown
-  view: (v: 'home' | 'poster') => unknown
+  view: (v: DashboardView) => unknown
   prefs: (p: Partial<PosterPrefs>) => unknown
   share: () => unknown
-  full: () => unknown
 }
 
 export type View = {
   board: Board | null
-  view: 'home' | 'poster'
+  view: DashboardView
   prefs: PosterPrefs
   /** The size a chat is long from, as set; 0 where long chats are not watched. */
   longAt: number
-  /** The drawing that opens the pane: the only one that moves. */
-  isOpening: boolean
   /** Cells across the pane, and about how many pixels each is. */
   columns: number
   cell: number
-  isFull: boolean
-  /** What the terminal has room for; the apps lay out by themselves. */
-  isTerminal: boolean
+  /** Where it is drawn. A `widget` is the small form of a minimized pane: a glance, no clicks. */
+  surface: 'terminal' | 'desktop' | 'vscode' | 'mobile' | 'widget'
   canShare: boolean
   suggests: boolean
 }
@@ -40,16 +36,36 @@ export const resultsOf = (b: Board): Results => {
   return { ...b.total, checks: { passed: checksPassed, failed: checksFailed } }
 }
 
+/** The page is read, not filled: past this many pixels it stays as wide and moves to the middle. */
+const WIDEST = 860
+/** The app's line height and the height of its buttons, in pixels: what a place on a drawing is counted in. */
+const ROW = 20, CONTROL = 30
+
+const SHARE = `<svg xmlns="http://www.w3.org/2000/svg" width="36" height="32" viewBox="0 0 36 32"><style>path{stroke:#F7F7F5}@media(prefers-color-scheme:light){path{stroke:#1A1A18}}</style><path transform="translate(9.5 6.5)" d="M8.5 12V1.5M5 4.7 8.5 1.2 12 4.7M4.5 8H2.6C2 8 1.5 8.5 1.5 9.1v7.3c0 .6.5 1.1 1.1 1.1h11.8c.6 0 1.1-.5 1.1-1.1V9.1c0-.6-.5-1.1-1.1-1.1h-1.9" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`
+
+const spoken = (x: { says: string; why: string }): string => (x.why ? `${x.says}. ${x.why}` : x.says)
+
 export function drawDashboard(els: ElementTable, v: View, act: Act) {
   const { Box, Text, Button } = els
   // The terminal's table answers to the name too, and draws nothing.
-  const Svg = !v.isTerminal && 'Svg' in els ? els.Svg : undefined
+  const Svg = v.surface !== 'terminal' && 'Svg' in els ? els.Svg : undefined
   const { board: b } = v
   if (b === null) return <Text dimColor>Reading your numbers.</Text>
   const r = resultsOf(b)
   const hasCard = v.canShare && Object.values(r.steps).some(n => (n ?? 0) > 0)
+  const cells = Math.max(1, Math.min(v.columns, Math.ceil(WIDEST / v.cell)))
+  const width = Math.max(300, Math.floor(cells * v.cell))
+  const page = (...children: RenderNode[]) => (
+    <Box flexDirection="column" alignItems="center">
+      <Box flexDirection="column" gap={1} width={cells}>
+        {children}
+      </Box>
+    </Box>
+  )
+  const back = <Button key="home" plain label="‹ Summary" onPress={() => act.view('home')} />
+  const compact = <Button key="compact" variant="primary" label="Compact" onPress={act.compact} />
 
-  if (v.view === 'poster') {
+  if (v.view === 'poster' && v.surface !== 'widget') {
     const { Select, Input } = els
     const all = headlines(r, b.at)
     const lead = all.find(h => h.id === v.prefs.headline) ?? all[0]!
@@ -70,56 +86,121 @@ export function drawDashboard(els: ElementTable, v: View, act: Act) {
         <Input key="name" label="Name on the card" placeholder="Leave empty for none" value={v.prefs.name} submitLabel="Use this name" onSubmit={(x: string) => act.prefs({ name: x.trim().slice(0, 40) })} />
         <Box flexDirection="row" gap={1}>
           <Button key="share" variant="primary" label="Open to download or share" onPress={act.share} />
-          <Button key="home" plain label="Back to the dashboard" onPress={() => act.view('home')} />
+          {back}
         </Box>
       </Box>
     )
   }
 
-  const page = drawPage(b, { width: Math.max(340, Math.min(1180, Math.floor(v.columns * v.cell))), longAt: v.longAt, moves: v.isOpening })
-  const buttons = (
-    <Box flexDirection="row" flexWrap="wrap" gap={1}>
-      {page.isLong ? <Button key="compact" variant="primary" label="Compact this chat" onPress={act.compact} /> : null}
-      {hasCard ? <Button key="poster" label="Make a card to share" onPress={() => act.view('poster')} /> : null}
-      {v.isFull || v.isTerminal ? null : <Button key="full" plain label="Full window" onPress={act.full} />}
-      <Button key="refresh" plain label="Refresh" onPress={act.refresh} />
-    </Box>
-  )
+  const o = { width, longAt: v.longAt }
   const note = v.suggests ? null : <Text dimColor>Model suggestions are off in settings.</Text>
-  if (Svg) {
-    const [first, ...others] = page.findings
-    const say = (list: typeof page.findings) => list.map(x => `${x.says}. ${x.why}`).join(' ')
+  if (Svg === undefined) {
+    // Where there is no picture the findings stand by themselves, with a level for each limit.
     return (
       <Box flexDirection="column" gap={1}>
-        {page.top ? <Svg source={page.top} height={page.topH} alt={first ? say([first]) : ''} isInteractive /> : null}
-        {buttons}
-        <Svg source={page.rest} height={page.restH} alt={say(page.top ? others : page.findings)} isInteractive />
+        {b.limits.map(l => (
+          <Box key={`limit-${l.name}`} flexDirection="row" gap={1}>
+            <Box width={16}>
+              <Text>{l.name}</Text>
+            </Box>
+            <Box width="50%" height={1} backgroundColor="userMessageBackground">
+              <Box width={`${Math.max(1, Math.min(100, Math.round(l.used)))}%`} height={1} backgroundColor={l.used >= 90 ? 'error' : l.runsOutAt !== undefined ? 'warning' : 'suggestion'} />
+            </Box>
+            <Text>{Math.floor(l.used)}%</Text>
+          </Box>
+        ))}
+        {findings(b, v.longAt).map(x => (
+          <Box key={x.says} flexDirection="column">
+            <Text bold>{x.says}</Text>
+            {x.why ? <Text dimColor>{x.why}</Text> : null}
+          </Box>
+        ))}
+        <Box flexDirection="row" flexWrap="wrap" gap={1}>
+          {offers(b, v.longAt) ? <Button key="compact" variant="primary" label="Compact this chat" onPress={act.compact} /> : null}
+          {hasCard ? <Button key="poster" label="Make a card to share" onPress={() => act.view('poster')} /> : null}
+        </Box>
         {note}
       </Box>
     )
   }
-  // Where there is no picture the findings stand by themselves, with a level for each limit.
-  return (
-    <Box flexDirection="column" gap={1}>
-      {b.limits.map(l => (
-        <Box key={`limit-${l.name}`} flexDirection="row" gap={1}>
-          <Box width={16}>
-            <Text>{l.name}</Text>
-          </Box>
-          <Box width="50%" height={1} backgroundColor="userMessageBackground">
-            <Box width={`${Math.max(1, Math.min(100, Math.round(l.used)))}%`} height={1} backgroundColor={l.used >= 90 ? 'error' : l.runsOutAt !== undefined ? 'warning' : 'suggestion'} />
-          </Box>
-          <Text>{Math.round(l.used)}%</Text>
+
+  /** A drawing without parts to point at is a picture; a chart reads its bars out under the pointer. */
+  const picture = (x: Drawn, w = width) => <Svg source={x.svg} width={w} height={x.h} alt={spoken(x)} />
+  const chart = (x: Drawn) => <Svg source={x.svg} height={x.h} alt={spoken(x)} isInteractive />
+
+  if (v.surface === 'widget') return picture(drawHome(b, o).hero)
+
+  if (v.view !== 'home' && v.view !== 'poster') {
+    const top = (
+      <Box flexDirection="row" justifyContent="space-between" alignItems="center">
+        {back}
+        {v.view === 'chat' && offers(b, v.longAt) ? compact : null}
+      </Box>
+    )
+    const detail = chart(drawDetail(b, v.view, o))
+    if (v.view !== 'week' && v.view !== 'month') return page(top, detail)
+    return page(
+      top,
+      picture(drawUsageHead(b, o)),
+      <Box flexDirection="row" gap={1}>
+        {(['week', 'month'] as const).map(x => (
+          <Button key={x} label={x === 'week' ? 'Week' : 'Month'} {...(x === v.view ? {} : { plain: true as const })} onPress={() => act.view(x)} />
+        ))}
+      </Box>,
+      detail,
+    )
+  }
+
+  const home = drawHome(b, o)
+  const isDesktop = v.surface === 'desktop'
+  /** The desktop app makes a button of the drawing itself. The others draw a button's words alone, so there it goes underneath. */
+  const card = (to: Detail, x: Drawn, more: string, w = width) =>
+    isDesktop ? (
+      <Button key={to} plain label={spoken(x)} onPress={() => act.view(to)}>
+        {picture(x, w)}
+      </Button>
+    ) : (
+      <Box flexDirection="column">
+        {picture(x, w)}
+        <Button key={to} plain label={more} onPress={() => act.view(to)} />
+      </Box>
+    )
+  const { hero, chat, models, usage, half } = home
+  const pair = [card('models', models, 'More about models', half), ...(usage ? [card('week', usage, 'More about usage', half)] : [])]
+  return page(
+    <Box flexDirection="row" justifyContent="space-between" alignItems="center">
+      <Text size="title" weight="bold">
+        Summary
+      </Text>
+      {!hasCard ? null : isDesktop ? (
+        <Button key="poster" plain label="Make a card to share" onPress={() => act.view('poster')}>
+          <Svg source={SHARE} width={36} height={32} alt="Share" />
+        </Button>
+      ) : (
+        <Button key="poster" plain label="Share" onPress={() => act.view('poster')} />
+      )}
+    </Box>,
+    card(hero.to, hero, hero.to === 'limit' ? 'More about this limit' : 'More about usage'),
+    chat.offerH > 0 && isDesktop ? (
+      <Box flexDirection="column">
+        {card('chat', chat, '')}
+        <Box position="absolute" right={2.2} bottom={(chat.offerH - CONTROL) / 2 / ROW}>
+          {compact}
         </Box>
-      ))}
-      {page.findings.map(x => (
-        <Box key={x.says} flexDirection="column">
-          <Text bold>{x.says}</Text>
-          {x.why ? <Text dimColor>{x.why}</Text> : null}
-        </Box>
-      ))}
-      {buttons}
-      {note}
-    </Box>
+      </Box>
+    ) : (
+      card('chat', chat, 'More about this chat')
+    ),
+    ...(chat.offerH > 0 && !isDesktop ? [compact] : []),
+    half < width ? (
+      <Box flexDirection="row" gap={1}>
+        {pair}
+      </Box>
+    ) : (
+      <Box flexDirection="column" gap={1}>
+        {pair}
+      </Box>
+    ),
+    ...(note ? [note] : []),
   )
 }
