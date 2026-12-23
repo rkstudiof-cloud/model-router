@@ -5,7 +5,7 @@ import type { TurnStepInput } from 'claude-code'
 import type { Feedback, ModelTier } from '../types'
 import { applyProof, checkResult, compareCheaper, trialOf } from '../hooks/evidence'
 import { limitNotice, longChatLimit, readLimits } from '../hooks/limits'
-import { callsByDay, headlines, personaOf, posterPage, posterSvg, short } from '../hooks/poster'
+import { highlights, percents, personaOf, postText, posterPage, posterSvg, short } from '../hooks/poster'
 import { EMPTY_STATS, addLifetimeStats, asIfStayed, decide, guardSwitch, heuristic, parseSeparate, parseTask } from '../hooks/route'
 import { readSetup, usedName } from '../hooks/setup'
 import { HARD_TASK, command, finish, step, submit, turn, world } from './world'
@@ -316,29 +316,61 @@ describe('what loads into every chat', () => {
 const TOTALS = { ...EMPTY_STATS, steps: { haiku: 40, sonnet: 160, opus: 500, fable: 0, other: 0 }, turns: 120, estUsd: 80, baselineUsd: 84, chatSavedUsd: 31, sparedTokens: 9_400_000, compactions: 3, since: NOW - 20 * DAY }
 
 describe('the poster', () => {
-  test('leads with money only when money was saved, and always has something true to say', () => {
-    expect(headlines(TOTALS, NOW).map(h => [h.id, h.figure])).toEqual([['saved', '$35'], ['spared', '9.4M'], ['calls', '700']])
-    expect(headlines({ ...TOTALS, chatSavedUsd: -10, sparedTokens: 0 }, NOW).map(h => h.id)).toEqual(['calls'])
+  test('adds money only when it is worth saying, and never claims more than an estimate', () => {
+    const ids = (o: object) => highlights({ ...TOTALS, ...o }).map(h => h.id)
+    expect(ids({})).toEqual(['saved', 'spared', 'none'])
+    // $9 is there to choose, and not what a card opens with.
+    expect(ids({ chatSavedUsd: 5 })).toEqual(['spared', 'none', 'saved'])
+    expect(ids({ chatSavedUsd: 5, sparedTokens: 0 })).toEqual(['none', 'saved'])
+    expect(ids({ chatSavedUsd: -10, sparedTokens: 0 })).toEqual(['none'])
+    const card = posterSvg(TOTALS, NOW, { theme: 'black' })
+    expect(card).toMatch(/about \$35<\/tspan> of usage saved, at API prices/)
+    expect(posterSvg(TOTALS, NOW, { theme: 'black', highlight: 'spared' })).toMatch(/about 9\.4M<\/tspan> tokens of re-reading skipped/)
+    expect(posterSvg(TOTALS, NOW, { theme: 'black', highlight: 'none' })).not.toMatch(/about/)
+    expect(postText(TOTALS, NOW, 'saved')).toMatch(/^700 Claude Code calls in 21 days\. Apparently I'm a Strategist: .* I saved about \$35 of usage, at API prices\./)
   })
-  test('gives every model that was used a block, and keeps the figure on the card', () => {
-    const svg = posterSvg({ ...TOTALS, steps: { haiku: 1, sonnet: 1, opus: 99_998, fable: 0, other: 0 } }, NOW, { theme: 'black' })
-    const blocks = [...svg.matchAll(/<rect x="([\d.]+)" y="640" width="([\d.]+)"/g)].map(m => [Number(m[1]), Number(m[2])] as const)
-    expect(blocks.length).toBe(3)
-    expect(Math.min(...blocks.map(b => b[1])) > 9).toBe(true)
-    expect(Math.round(blocks[2]![0] + blocks[2]![1])).toBe(1004)
-    for (const saved of [1.2, 35, 84_000]) {
-      const size = Number(/letter-spacing="[^"]*" fill="#111111">/.test(posterSvg({ ...TOTALS, chatSavedUsd: saved }, NOW, { theme: 'yellow' })) && /font-size="([\d.]+)" font-weight="700" letter/.exec(posterSvg({ ...TOTALS, chatSavedUsd: saved }, NOW, { theme: 'yellow' }))?.[1])
-      expect(size > 150 && size <= 380).toBe(true)
+  test('says what the ring counts, inside it, and what model-router is, under it', () => {
+    const card = posterSvg(TOTALS, NOW, { theme: 'white' })
+    expect(card).toMatch(/>700<[^]*>Claude Code calls<[^]*>in 21 days</)
+    expect(card).toMatch(/>How I use Claude Code</)
+    expect(card).toMatch(/model-router, a free dashboard for Claude Code/)
+    expect(posterSvg(TOTALS, NOW, { theme: 'white', name: 'Asha Rao' })).not.toMatch(/How I use/)
+  })
+  test('shares add up to 100, and a trace is said as one', () => {
+    expect(percents([260, 2100, 3300, 1400])).toEqual(['3%', '30%', '47%', '20%'])
+    expect(percents([4169, 65, 3])).toEqual(['98%', '2%', '<1%'])
+    expect(percents([99_999, 1])).toEqual(['>99%', '<1%'])
+    expect(percents([5])).toEqual(['100%'])
+    expect(percents([1, 1, 1])).toEqual(['34%', '33%', '33%'])
+  })
+  test('draws each model as long as its share, a trace as a dot', () => {
+    const draw = (steps: Partial<typeof TOTALS.steps>) => posterSvg({ ...TOTALS, steps: { haiku: 0, sonnet: 0, opus: 0, fable: 0, other: 0, ...steps } }, NOW, { theme: 'black' })
+    const R = 286, S = 78, len = 2 * Math.PI * R, gap = 14
+    for (const steps of [{ haiku: 1, sonnet: 1, opus: 99_998 }, { haiku: 20, sonnet: 47, opus: 30, fable: 3 }, { haiku: 3, sonnet: 65, opus: 4169 }]) {
+      const svg = draw(steps), bands = [...svg.matchAll(/stroke-dasharray="([\d.]+) /g)].map(m => Number(m[1]) + S), dots = [...svg.matchAll(/ r="([\d.]+)" fill="#/g)].map(m => Number(m[1]) * 2), n = Object.keys(steps).length
+      expect(bands.length + dots.length).toBe(n)
+      expect(Math.abs([...bands, ...dots].reduce((a, x) => a + x, 0) + n * gap - len) < 2).toBe(true)
+      const most = Math.max(...Object.values(steps)) / Object.values(steps).reduce((a, x) => a + x, 0)
+      expect(Math.abs(Math.max(...bands) / (len - n * gap) - most) < 0.03).toBe(true)
+      expect(Math.min(...bands, ...dots) >= 22).toBe(true)
     }
+    // One model alone is a whole ring, and nothing yet an empty one.
+    expect(draw({ opus: 5 })).not.toMatch(/stroke-dasharray/)
+    expect(draw({})).not.toMatch(/NaN|Infinity|undefined/)
+  })
+  test('shrinks a long name and a long figure to fit', () => {
+    const size = (name: string) => Number(/id="NAME"[^>]*font-size="([\d.]+)"/.exec(posterSvg(TOTALS, NOW, { theme: 'black', name }))?.[1])
+    expect(size('Asha Rao')).toBe(50)
+    expect(size('W'.repeat(40)) * 40 * 0.92 <= 921).toBe(true)
+    expect(size('\u5c71'.repeat(40)) * 40 <= 921).toBe(true)
+    const card = posterSvg({ ...TOTALS, steps: { ...TOTALS.steps, opus: 8_888_888_888 } }, NOW, { theme: 'black' })
+    expect(card).toMatch(/>8\.9B</)
   })
   test('names the kind of router you are from how your calls split', () => {
     const of = (haiku: number, sonnet: number, opus: number, fable = 0) => personaOf({ haiku, sonnet, opus, fable }).name
+    expect(personaOf({ haiku: 0, sonnet: 2, opus: 98 }).because).toBe('98% of my calls went to Opus')
+    expect(of(0, 1, 3)).toBe('Fresh Start')
     expect([of(1, 9, 90), of(5, 25, 70), of(20, 45, 35), of(50, 30, 20), of(5, 80, 15), of(0, 10, 70, 20)]).toEqual(['Deep Diver', 'Strategist', 'Conductor', 'Speedrunner', 'Steady Hand', 'Moonshot'])
-  })
-  test('shows quiet days as quiet, from the first day counted', () => {
-    const day = (calls: number) => ({ usd: 1, calls, saved: 0 })
-    expect(callsByDay({ '2026-12-20': day(5), '2026-12-23': day(9) }, NOW)).toEqual([5, 0, 0, 9])
-    expect(callsByDay(undefined, NOW)).toEqual([])
   })
   test('draws a name as text, never as markup', () => {
     const svg = posterSvg(TOTALS, NOW, { theme: 'blue', name: '<script>alert(1)</script>"&' })
@@ -348,11 +380,6 @@ describe('the poster', () => {
     const page = posterPage(TOTALS, NOW, { theme: 'blue', name: '"><img src=x onerror=alert(1)>' })
     expect(page).not.toMatch(/<img/)
     expect((page.match(/<script>/g) ?? []).length).toBe(1)
-  })
-  test('leaves the test runs out until there are enough to mean something', () => {
-    const svg = (passed: number, failed: number) => posterSvg({ ...TOTALS, checks: { passed, failed } }, NOW, { theme: 'black' })
-    expect(svg(2, 4)).not.toMatch(/test runs passed/)
-    expect(svg(18, 2)).toMatch(/90%[^]*test runs passed/)
   })
   test('writes numbers a person can read', () => {
     expect([7, 1284, 48_213, 999_600, 48_200_000, 2.5e9].map(short)).toEqual(['7', '1,284', '48K', '1M', '48.2M', '2.5B'])
@@ -377,22 +404,55 @@ test('the dashboard opens once by itself, then on request, on every surface', as
   await $.session.start(START)
   expect(w.opened).toEqual(['model-router'])
   await turn($, w, 't1', 400_000)
+  // Ten calls a message, as real work has: with one or two, compacting would not pay for itself.
+  for (let i = 1; i < 10; i++) await step($, 't1', i, OPUS)
   const said = await command($, 'dashboard')
   expect(said.text).toMatch(/dashboard is open/)
   const ui = await pane($, 'terminal')
-  expect((await ui.find({ type: 'Text', text: /This chat is carrying/ }))?.text).toMatch(/401k tokens/)
-  expect((await ui.find({ type: 'Text', text: /Weekly limit: / }))?.text).toMatch(/50% used\. Runs out .* around /)
+  expect((await ui.find({ type: 'Text', text: /This chat holds/ }))?.text).toMatch(/400k tokens, which is long/)
+  expect((await ui.find({ type: 'Text', text: /Weekly limit: / }))?.text).toMatch(/50% used\. Runs out .* around\s/)
   await ui.unmount()
   for (const bodyColumns of [50, 140]) {
     const app = await $.ui.mount({ plugin: 'model-router', surface: 'desktop', component: 'Pane', requestId: 'model-router', props: { ...PANE, bodyColumns, placement: 'dock' } } as never)
     const drawings = (await app.findAll({ type: 'Svg' })) as unknown as { props: { alt: string; source: string } }[]
-    expect(drawings.length).toBe(2)
-    expect(drawings[0]!.props.alt).toMatch(/Weekly limit: 50% used/)
-    expect(drawings[1]!.props.alt).toMatch(/This chat is carrying 401k tokens.*Re-reading chats is \d+% of your usage/)
+    // Share, the limit, the chat, the models and the days: each a button of its own.
+    expect(drawings.map(x => x.props.alt.split(/[.:]/)[0])).toEqual(['Share', 'Weekly limit', 'This chat holds 400k tokens, which is long', 'Models', 'Usage today'])
     for (const c of drawings) expect(c.props.source.length < 131_072).toBe(true)
-    expect(await app.find({ key: 'compact' } as never)).toBeDefined()
+    for (const key of ['poster', 'limit', 'chat', 'compact', 'models', 'week']) expect(await app.find({ key } as never)).toBeDefined()
     await app.unmount()
   }
+})
+
+test('each card opens its page and leads back, and compacting shows at once', async ($, on) => {
+  const w: World = { model: OPUS, contextTokens: 400_000, compact: 2, now: NOW, limits: [{ kind: 'seven_day', percentUsed: 50, resetsAt: iso(NOW + 5 * DAY) }], disk: { 'lifetime-stats-3': TOTALS } }
+  world(on, w, [], [])
+  await $.session.start(START)
+  await turn($, w, 't1', 400_000)
+  for (let i = 1; i < 10; i++) await step($, 't1', i, OPUS)
+  await command($, 'dashboard')
+  const app = await $.ui.mount({ plugin: 'model-router', surface: 'desktop', component: 'Pane', requestId: 'model-router', props: { ...PANE, placement: 'dock' } } as never)
+  const alts = async () => ((await app.findAll({ type: 'Svg' })) as unknown as { props: { alt: string } }[]).map(x => x.props.alt).join(' | ')
+  for (const [key, says] of [['limit', /^Weekly limit: Runs out/], ['chat', /^This chat is long/], ['models', /^Models show here after/], ['week', /^Your first days.*Last 7 days/]] as const) {
+    await app.press({ key })
+    expect(await alts()).toMatch(says)
+    await app.press({ key: 'home' })
+    expect(await alts()).toMatch(/Usage today/)
+  }
+  await app.press({ key: 'week' })
+  await app.press({ key: 'month' })
+  expect(await alts()).toMatch(/at API prices/)
+  await app.press({ key: 'home' })
+  w.contextTokens = 130_000
+  await app.press({ key: 'compact' })
+  expect(w.commands?.length).toBe(1)
+  expect(await alts()).toMatch(/This chat holds 130k tokens, a good size/)
+  expect(await app.find({ key: 'compact' } as never)).toBeUndefined()
+  await app.unmount()
+  // Minimized it is one glance, with nothing to press.
+  const small = await $.ui.mount({ plugin: 'model-router', surface: 'desktop', component: 'Pane', requestId: 'model-router', props: { ...PANE, bodyColumns: 36, placement: 'widget' } } as never)
+  expect((await small.findAll({ type: 'Svg' })).length).toBe(1)
+  expect((await small.findAll({ type: 'Button' })).length).toBe(0)
+  await small.unmount()
 })
 
 test('the poster is chosen, named, written to disk and opened, with nothing private in it', async ($, on) => {
@@ -402,8 +462,9 @@ test('the poster is chosen, named, written to disk and opened, with nothing priv
   expect((await command($, 'poster')).text).toMatch(/Your card/)
   const ui = await pane($, 'desktop')
   await ui.input({ key: 'name', text: 'Asha Rao' })
-  await ui.select({ key: 'theme', value: 'blue' })
-  expect(w.disk?.['poster-1']).toEqual({ theme: 'blue', name: 'Asha Rao' })
+  await ui.press({ key: 'color-blue' })
+  await ui.press({ key: 'say-spared' })
+  expect(w.disk?.['poster-1']).toEqual({ theme: 'blue', highlight: 'spared', name: 'Asha Rao' })
   await ui.press({ key: 'share' })
   const page = w.files?.['/home/me/.claude/model-router-poster.html'] ?? ''
   expect(page).toMatch(/Asha Rao/)
@@ -490,11 +551,12 @@ test('every drawing says how big it is, and fits its pane', async ($, on) => {
   type Drawn = { props: { source: string; width?: number; height?: number } }
   for (const surface of ['desktop', 'vscode', 'mobile'] as const)
     for (const bodyColumns of [42, 86, 200]) {
-      for (const page of ['dashboard', 'poster']) {
-        await command($, page)
+      for (const page of ['dashboard', 'limit', 'chat', 'models', 'week', 'poster']) {
+        await command($, page === 'poster' ? page : 'dashboard')
         const ui = await $.ui.mount({ plugin: 'model-router', surface, component: 'Pane', requestId: 'model-router', props: { ...PANE, bodyColumns, placement: 'dock' } } as never)
+        if (!['dashboard', 'poster'].includes(page)) await ui.press({ key: page })
         const drawn = (await ui.findAll({ type: 'Svg' })) as unknown as Drawn[]
-        expect(drawn.length).toBe(page === 'poster' ? 1 : 2)
+        if (['dashboard', 'poster'].includes(page)) expect(drawn.length).toBe(page === 'poster' ? 1 : surface === 'desktop' ? 5 : 4)
         for (const { props } of drawn) {
           const [, w, h] = /^<svg [^>]*?width="([\d.]+)" height="([\d.]+)"/.exec(props.source.replace(/viewBox="[^"]*" /, '')) ?? []
           const [, vw, vh] = /viewBox="0 0 ([\d.]+) ([\d.]+)"/.exec(props.source) ?? []
@@ -502,7 +564,9 @@ test('every drawing says how big it is, and fits its pane', async ($, on) => {
           // Without a height of its own an app draws it 150 pixels high.
           const width = props.width ?? Number(w)
           expect(Math.abs(props.height! / width - Number(h) / Number(w)) < 0.01).toBe(true)
-          expect(width <= Math.max(340, bodyColumns * 8.9)).toBe(true)
+          expect(width <= Math.max(300, bodyColumns * 8.9)).toBe(true)
+          // Each drawing is as wide as it was drawn for: text would come out small, or large.
+          expect(Math.abs(width - Number(w)) < 1 || page === 'poster').toBe(true)
         }
         await ui.unmount()
       }

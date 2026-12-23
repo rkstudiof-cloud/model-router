@@ -1,454 +1,505 @@
-// The dashboard as two drawings: what was read in, SVG and the same findings in words out.
-import type { Board, BoardLimit, ChatMessage, ModelTier, Route } from '../types'
-import { DARK, DIN, LIGHT, NAME, TIERS, UI, about, esc, f, figure, k, pct, text, usd, wrap } from './sign'
-import type { TextStyle } from './sign'
-import { compactCost, dayKey, longFrom, priceOf } from './route'
+// The dashboard's drawings: a summary to read at a glance, and a page of detail behind each part of it.
+import type { Board, BoardLimit, ModelTier } from '../types'
+import { NAME, UI, esc, f, k, pct, usd } from './sign'
+import { TIERS, compactCost, dayKey, longFrom, priceOf, rank } from './route'
 
 const HOUR = 3_600_000
 const DAY = 24 * HOUR
 
-type Part = { svg: string; h: number; says: string; why: string }
-type Draw = (x: number, y: number, w: number) => Part
-type Data = Board & { longAt: number }
+export type Theme = 'auto' | 'dark' | 'light'
+/** The pages behind the summary. */
+export type Detail = 'limit' | 'chat' | 'models' | 'week' | 'month'
+/** What a drawing says, for a reader that cannot see it, and where there is no picture. */
+export type Finding = { says: string; why: string }
+/** `h`: how tall it is drawn. An app gives a drawing that does not say a box 150 pixels high. */
+export type Drawn = Finding & { svg: string; h: number }
+/** `longAt`: the size a chat is long from, as set; 0 where long chats are not watched. */
+export type Options = { width: number; longAt: number; theme?: Theme }
+type Data = Board & { longAt: number; theme: Theme }
 
-const lines = (x: number, y: number, s: string, size: number, width: number, o: TextStyle = {}, lead = 1.32): { svg: string; h: number } => {
-  const all = wrap(s, size, width, o.din)
-  return { svg: all.map((l, i) => text(x, y + i * size * lead, l, { size, ...o })).join(''), h: all.length * size * lead }
+// ---------------------------------------------------------------- the kit
+
+// Neutral steps, one signal (yellow, then red) for what needs you, green for a limit in good shape, a color for
+// each model. Cards are a wash over whatever the app's ground is. Marks were checked for contrast on both.
+const DARK = '--card:rgba(255,255,255,.07);--ink:#F7F7F5;--soft:#AEAEA8;--fill:#8E8E88;--track:#4A4A46;--line:rgba(255,255,255,.12);--ok:#30D158;--warn:#FFC61A;--bad:#FF5A4F;--haiku:#E07B1F;--sonnet:#17A673;--opus:#4C86FF;--fable:#E0569B'
+const LIGHT = '--card:rgba(20,20,10,.045);--ink:#1A1A18;--soft:#5E5E59;--fill:#85857E;--track:#D8D7CF;--line:rgba(20,20,10,.12);--ok:#1E8E3E;--warn:#BA7600;--bad:#D9342B;--haiku:#C96A12;--sonnet:#0B8F63;--opus:#2563EB;--fable:#D13A86'
+
+// Nothing moves: a drawing that is not in view can stay on its first frame, and that must never show a wrong amount.
+const css = (t: Theme): string =>
+  `<style>${t === 'dark' ? `svg{${DARK}}` : t === 'light' ? `svg{${LIGHT}}` : `svg{${DARK}}@media(prefers-color-scheme:light){svg{${LIGHT}}}`}text{font-variant-numeric:tabular-nums}.b text{opacity:0}.b:hover text{opacity:1}.sky:has(.b:hover) .d{opacity:0}.sky:has(.b:hover) .b:not(:hover) .m{fill-opacity:.4}</style>`
+const doc = (w: number, h: number, body: string, theme: Theme): string =>
+  `<svg xmlns="http://www.w3.org/2000/svg" width="${f(w)}" height="${f(h)}" viewBox="0 0 ${f(w)} ${f(h)}" font-family="${UI}">${css(theme)}${body}</svg>`
+
+type T = { s?: number; w?: number; c?: string; a?: 'middle' | 'end'; cls?: string }
+/** Text on one line. Large type is set tighter, as the system font wants it. */
+const text = (x: number, y: number, t: string, o: T = {}): string => {
+  const s = o.s ?? 15
+  return `<text x="${f(x)}" y="${f(y)}" font-size="${s}" font-weight="${o.w ?? 400}" fill="var(--${o.c ?? 'ink'})"${o.a ? ` text-anchor="${o.a}"` : ''}${s >= 22 ? ` letter-spacing="${(-s * 0.012).toFixed(2)}"` : ''}${o.cls ? ` class="${o.cls}"` : ''}>${esc(t)}</text>`
 }
+/** A number and the words that belong to it, on one line. */
+const figure = (x: number, y: number, n: string, after: string, s = 30): string =>
+  `<text x="${f(x)}" y="${f(y)}" font-size="${s}" font-weight="600" letter-spacing="-.5" fill="var(--ink)">${esc(n)}<tspan font-size="${s > 26 ? 17 : 16}" font-weight="400" letter-spacing="0" fill="var(--soft)" dx="6">${esc(after)}</tspan></text>`
 
-/** A finding and what is behind it: every section opens with one. */
-const heading = (x: number, y: number, w: number, says: string, why: string): Part => {
-  const a = lines(x, y + 24, says, 27, w, { din: true, weight: 700 }, 1.16)
-  const b = lines(x, y + a.h + 24, why, 14.5, w, { fill: 'var(--soft)' }, 1.45)
-  return { svg: a.svg + b.svg, h: a.h + b.h + 8, says, why }
+// There is nothing to measure with here, so widths are the face's averages.
+const wide = (t: string, s: number, w = 400): number => [...t].reduce((n, c) => n + (/[ \u00a0.,:;'ilj|!]/.test(c) ? 0.28 : /[mwMW%]/.test(c) ? 0.86 : /[A-Z0-9$]/.test(c) ? 0.63 : 0.545), 0) * s * (w >= 600 ? 1.04 : 1)
+/** A name cut to the room it has. */
+const fit = (t: string, s: number, room: number, w = 400): string => {
+  let n = t.length
+  while (n > 3 && wide(`${t.slice(0, n)}…`, s, w) > room) n--
+  return wide(t, s, w) <= room ? t : `${t.slice(0, n).trimEnd()}…`
 }
-
-const when = (t: number, now: number): string => {
-  const d = new Date(Math.round(t / HOUR) * HOUR), hour = d.toLocaleTimeString('en-US', { hour: 'numeric' }).toLowerCase()
-  const midnight = (x: number) => new Date(x).setHours(0, 0, 0, 0)
-  const away = Math.round((midnight(d.getTime()) - midnight(now)) / DAY)
-  const at = hour === '12 pm' ? 'noon' : hour === '12 am' ? 'midnight' : hour
-  return `${away === 0 ? 'today' : away === 1 ? 'tomorrow' : d.toLocaleDateString('en-US', { weekday: 'long' })} around ${at}`
-}
-
-// ---------------------------------------------------------------- where the plan stands
-
-type Level = 'clear' | 'slow' | 'stop'
-type State = 'spent' | 'short' | 'close' | 'fine' | 'early'
-
-/** Whether a limit lasts until it resets. `runsOutAt` is the pace's own answer; early in a window there is none. */
-export function outlook(l: BoardLimit, now: number): { state: State; level: Level; out?: number } {
-  if (l.used >= 100) return { state: 'spent', level: 'stop' }
-  const all = l.start !== undefined && l.end !== undefined ? l.end - l.start : 0
-  if (l.runsOutAt !== undefined && l.used >= 15 && l.runsOutAt < l.end! - all * 0.03) return { state: 'short', level: l.used >= 90 ? 'stop' : 'slow', out: l.runsOutAt }
-  if (l.used >= 90) return { state: 'close', level: 'slow' }
-  return { state: all > 0 && now - l.start! < all * 0.1 && l.used >= 5 ? 'early' : 'fine', level: 'clear' }
-}
-const RANK: Record<Level, number> = { clear: 0, slow: 1, stop: 2 }
-
-const PAINT: Record<Level, { bg: string; ink: string; soft: string }> = {
-  clear: { bg: 'none', ink: 'var(--ink)', soft: 'var(--soft)' },
-  slow: { bg: '#FFC21A', ink: '#111', soft: '#4A3A00' },
-  stop: { bg: '#C9271A', ink: '#fff', soft: '#FFE4E1' },
-}
-/** Where the plan stands: the limit that needs you most. Plain while all is well; the whole band turns yellow, then red, when it is not. */
-function limitBand(d: Data, w: number, M: number): Part {
-  const ranked = d.limits.map(l => ({ l, ...outlook(l, d.at) })).sort((a, b) => RANK[b.level] - RANK[a.level] || b.l.used - a.l.used)
-  const first = ranked[0]
-  if (!first) return costBand(d, w, M)
-  const { l, level, out, state } = first
-  const isWide = w >= 860, { bg, ink, soft } = PAINT[level]
-  const hasWindow = l.start !== undefined && l.end !== undefined
-  const start = l.start ?? 0, stop = l.end ?? 1
-  const isDays = stop - start > 2 * DAY
-  const early = out === undefined ? 0 : stop - out
-  const span = (ms: number) => { const n = ms >= 1.5 * DAY ? Math.round(ms / DAY) : Math.max(1, Math.round(ms / HOUR)); return `${n} ${ms >= 1.5 * DAY ? 'day' : 'hour'}${n === 1 ? '' : 's'}` }
-  const says = state === 'short' ? `Runs out ${when(out!, d.at)}` : state === 'spent' ? `Used up${hasWindow ? `. Back ${when(stop, d.at)}` : ''}` : state === 'close' ? `Nearly used up${hasWindow ? ', but it resets first' : ''}` : !hasWindow ? 'Room left' : state === 'early' ? 'Too early to tell the pace' : 'On track to last'
-  const why = state === 'short' ? `That is ${span(early)} before it resets, if this pace holds.` : state === 'spent' || !hasWindow ? '' : `It resets ${when(stop, d.at)}.`
-  const tw = isWide ? w * 0.33 : w - 2 * M, big = isWide ? 124 : 100
-  let y = M + 6
-  let s = text(M, y + 10, l.name, { size: 15, weight: 600, fill: ink })
-  y += big * 0.94 + 8
-  s += figure(M, y, big, String(Math.round(l.used)), '%', ink, 'used')
-  const a = lines(M, y + 50, says, isWide ? 34 : 29, tw, { din: true, weight: 700, fill: ink }, 1.12)
-  const b = why ? lines(M, y + 46 + a.h, why, 14.5, tw, { fill: soft }, 1.45) : { svg: '', h: 0 }
-  s += a.svg + b.svg
-  const textEnd = y + 46 + a.h + b.h
-  // The window, left to right; the allowance, bottom to top.
-  const x0 = isWide ? w * 0.43 : M, x1 = w - M
-  const y0 = isWide ? M + 24 : textEnd + 36
-  // Before its first reading the router can only guess the way: that stretch is dotted.
-  const seen = l.curve.filter(p => p[0] >= start && p[0] < d.at)
-  const pts: [number, number][] = [...seen, [d.at, l.used]]
-  const isLate = pts[0]![0] - start > (stop - start) * 0.03
-  const y1 = isWide ? Math.max(textEnd - (isLate ? 48 : 26), y0 + 150) : y0 + 160
-  const X = (t: number) => x0 + ((t - start) / (stop - start)) * (x1 - x0)
-  const Y = (p: number) => y1 - (p / 100) * (y1 - y0)
-  let end = textEnd
-  if (hasWindow) {
-    s += `<path d="M${f(x0)},${f(y0)}H${f(x1)}" stroke="${ink}" stroke-opacity=".3"/><path d="M${f(x0)},${f(y1)}H${f(x1)}" stroke="${ink}" stroke-opacity=".55"/>` + text(x0, y0 - 9, '100%', { size: 13, fill: soft })
-    s += `<path d="M${f(x0)},${f(y1)}L${f(x1)},${f(y0)}" stroke="${ink}" stroke-opacity=".5" stroke-dasharray="1.5 5" stroke-linecap="round" stroke-width="1.5"/>`
-    // Ticks at the real midnights (or hours), each name in the middle of its own stretch.
-    const next = (t: number) => { const q = new Date(t); return isDays ? new Date(q.getFullYear(), q.getMonth(), q.getDate() + 1).getTime() : Math.floor(t / HOUR) * HOUR + HOUR }
-    for (let t = start; t < stop; ) {
-      const to = Math.min(next(t), stop), at = new Date(t)
-      if (to < stop) s += `<path d="M${f(X(to))},${f(y1)}v5" stroke="${ink}" stroke-opacity=".55"/>`
-      const name = isDays ? at.toLocaleDateString('en-US', { weekday: 'short' }) : at.toLocaleTimeString('en-US', { hour: 'numeric' }).toLowerCase()
-      if (X(to) - X(t) >= (isDays ? 26 : 40)) s += text((X(t) + X(to)) / 2, y1 + 20, name, { size: 13, fill: soft, mid: true })
-      t = to
+/** Breaks a sentence to a width; a headline so that its lines come out about even. */
+export function wrap(t: string, s: number, room: number, w = 400): string[] {
+  const fill = (r: number) => {
+    const out: string[] = []
+    for (const word of t.split(' ')) {
+      const l = out.at(-1)
+      if (l !== undefined && wide(`${l} ${word}`, s, w) <= r) out[out.length - 1] = `${l} ${word}`
+      else out.push(word)
     }
-    const at = (p: [number, number]) => `${f(X(p[0]))},${f(Y(p[1]))}`
-    if (isLate) s += `<path d="M${f(x0)},${f(y1)}L${at(pts[0]!)}" stroke="${ink}" stroke-opacity=".7" stroke-width="2.5" stroke-dasharray="1 6" stroke-linecap="round"/>`
-    const path = `${isLate ? 'M' : `M${f(x0)},${f(y1)}L`}${pts.map(at).join('L')}`
-    s += `<g class="wipe"><path d="${path}V${f(y1)}H${f(isLate ? X(pts[0]![0]) : x0)}Z" fill="${ink}" fill-opacity=".14"/><path d="${path}" fill="none" stroke="${ink}" stroke-width="4.5" stroke-linejoin="round" stroke-linecap="round"/></g>`
-    if (out !== undefined) {
-      const ox = X(out), flips = ox + 14 + 150 > x1
-      s += `<path d="M${f(X(d.at))},${f(Y(l.used))}L${f(ox)},${f(y0)}" stroke="${ink}" stroke-width="3" stroke-dasharray="2 8" stroke-linecap="round"/><circle cx="${f(ox)}" cy="${f(y0)}" r="7" fill="${ink}"/>`
-      s += text(flips ? Math.min(ox + 7, x1) : ox + 14, flips ? y0 - 14 : y0 + 24, 'Runs out', { size: 14.5, weight: 650, fill: ink, end: flips })
-    }
-    s += `<circle cx="${f(X(d.at))}" cy="${f(Y(l.used))}" r="7.5" fill="${bg === 'none' ? 'var(--bg)' : bg}" stroke="${ink}" stroke-width="4"/>` + text(X(d.at) > x1 - 60 ? x1 - 14 : X(d.at) + (l.used > 80 ? 4 : 16), Y(l.used) + (l.used > 80 ? 30 : 5), 'Now', { size: 14.5, weight: 650, fill: ink, end: X(d.at) > x1 - 60 })
-    if (X(d.at) < x0 + (x1 - x0) * 0.6) s += text(x1, Y(76) + 22, 'Steady pace', { size: 13, fill: soft, end: true })
-    end = Math.max(end, y1 + 26)
-    if (isLate) { s += text(x0, y1 + 44, 'Dotted: before the router was watching.', { size: 13, fill: soft }); end = Math.max(end, y1 + 48) }
-  } else {
-    // A limit without a window has no pace: just how full it is.
-    const my = isWide ? textEnd - 40 : textEnd + 24
-    s += `<rect x="${f(x0)}" y="${f(my)}" width="${f(x1 - x0)}" height="18" rx="3" fill="${ink}" fill-opacity=".16"/><rect x="${f(x0)}" y="${f(my)}" width="${f(Math.max(3, (Math.min(100, l.used) / 100) * (x1 - x0)))}" height="18" rx="3" fill="${ink}"/>`
-    end = Math.max(end, my + 26)
+    return out
   }
-  if (ranked.length > 1) {
-    end += 22
-    let ox = M
-    for (const o of ranked.slice(1)) {
-      const label = `${o.l.name} ${Math.round(o.l.used)}%`, iw = label.length * 7.4 + 34
-      if (ox > M && ox + iw - 34 > w - M) { ox = M; end += 24 }
-      s += `<text x="${f(ox)}" y="${f(end)}" font-size="14" fill="${soft}">${esc(o.l.name)} <tspan font-family="${DIN}" font-size="17" font-weight="700" fill="${ink}">${Math.round(o.l.used)}%</tspan></text>`
-      ox += iw
-    }
+  const n = fill(room).length
+  let r = room
+  if (s >= 22) while (n > 1 && r > room * 0.55 && fill(r - 6).length === n) r -= 6
+  return fill(r)
+}
+/** Lines from a first baseline at `y`; `end` is the last one. */
+const para = (x: number, y: number, t: string, room: number, o: T = {}, lead = 1.35): { svg: string; end: number } => {
+  const s = o.s ?? 15, all = wrap(t, s, room, o.w)
+  return { svg: all.map((l, i) => text(x, y + i * s * lead, l, o)).join(''), end: y + (all.length - 1) * s * lead }
+}
+const rect = (x: number, y: number, w: number, h: number, c: string, r = 0, more = ''): string => `<rect x="${f(x)}" y="${f(y)}" width="${f(Math.max(0, w))}" height="${f(Math.max(0, h))}" rx="${r}" fill="var(--${c})"${more}/>`
+/** A bar's upper part: round on top, square where it meets the rest. */
+const capped = (x: number, y: number, w: number, h: number, r: number, c: string): string => { const q = Math.min(r, h); return `<path class="m" d="M${f(x)},${f(y + h)}V${f(y + q)}a${f(q)},${f(q)} 0 0 1 ${f(q)},${f(-q)}H${f(x + w - q)}a${f(q)},${f(q)} 0 0 1 ${f(q)},${f(q)}V${f(y + h)}Z" fill="var(--${c})"/>` }
+/** As round as the wash the app lays over a card under the pointer. */
+const RADIUS = 12, PAD = 20
+const panel = (y: number, w: number, h: number): string => rect(0, y, w, h, 'card', RADIUS)
+const chevron = (x: number, y: number): string => `<path d="M${f(x)},${f(y - 5)}l5,5l-5,5" fill="none" stroke="var(--fill)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>`
+/** Cuts `path` out of what is drawn under it, so the ground shows, whatever its color. */
+const cut = (id: string, path: string, width: number): string => `<mask id="${id}" maskUnits="userSpaceOnUse" x="-20" y="-20" width="4000" height="4000"><rect x="-20" y="-20" width="4000" height="4000" fill="#fff"/><path d="${path}" stroke="#000" stroke-width="${width}"/></mask>`
+const mark = (path: string): string => `<path d="${path}" stroke="var(--ink)" stroke-width="3" stroke-linecap="round"/>`
+
+const legend = (items: readonly (readonly [color: string, name: string, n: string])[], x: number, y: number, room: number): { svg: string; end: number } => {
+  let s = '', at = x
+  for (const [c, name, n] of items) {
+    const iw = 16 + wide(name, 14) + 6 + wide(n, 14, 600), isTrack = c === 'track'
+    if (at > x && at + iw > x + room) { at = x; y += 22 }
+    s += `<circle cx="${f(at + 5)}" cy="${f(y - 5)}" r="${isTrack ? 4.25 : 5}" fill="var(--${c})"${isTrack ? ' stroke="var(--fill)" stroke-width="1.5"' : ''}/><text x="${f(at + 16)}" y="${f(y)}" font-size="14" fill="var(--soft)">${esc(name)} <tspan fill="var(--ink)" font-weight="600">${esc(n)}</tspan></text>`
+    at += iw + 22
   }
-  const h = end + (isWide ? M - 12 : M - 2)
-  return { svg: (bg === 'none' ? '' : `<rect width="${f(w)}" height="${f(h)}" fill="${bg}"/>`) + s, h, says: `${l.name}: ${Math.round(l.used)}% used. ${says}`, why: [why, ...ranked.slice(1).map(o => `${o.l.name}: ${Math.round(o.l.used)}% used.`)].filter(Boolean).join(' ') }
+  return { svg: s, end: y }
 }
 
-/** No plan limit to watch, as on an API key: the money leads. */
-function costBand(d: Data, w: number, M: number): Part {
-  const m = month(d)
-  if (m.all.usd <= 0) return { svg: '', h: 0, says: '', why: '' }
-  const isWide = w >= 860, big = isWide ? 124 : 100
-  let s = text(M, M + 16, 'Today so far, at API prices', { size: 15, weight: 600 })
-  const y = M + 14 + big * 0.94
-  s += figure(M, y, big, usd(m.today.usd), '', 'var(--ink)')
-  const past = m.list.slice(0, -1).filter(q => q.usd > 0), usual = past.reduce((a, q) => a + q.usd, 0) / Math.max(1, past.length)
-  const says = past.length > 2 ? `A usual working day is about ${about(usual)}` : 'Your first days with the router'
-  const why = `${about(m.all.usd)} ${m.since}.`
-  const a = lines(M, y + 50, says, isWide ? 34 : 29, isWide ? w * 0.32 : w - 2 * M, { din: true, weight: 700 }, 1.16)
-  const b = text(M, y + 46 + a.h, why, { size: 14.5, fill: 'var(--soft)' })
-  s += a.svg + b
-  const end = y + 46 + a.h + 10
-  const x0 = isWide ? w * 0.43 : M, x1 = w - M, y1 = isWide ? end - 6 : end + 150, H = isWide ? y1 - M - 10 : 120
-  s += bars(m, x0, y1, x1 - x0, H)
-  return { svg: s, h: (isWide ? Math.max(end, y1 + 26) : y1 + 26) + M - 12, says: `${usd(m.today.usd)} today, at API prices. ${says}`, why }
+type Row = { name: string; value: string; note?: string; c?: string; part?: number }
+/** A grouped list: names on the left, numbers on the right, a hairline between. */
+function rows(list: readonly Row[], y: number, w: number): { svg: string; end: number } {
+  const hs = list.map(r => (r.part !== undefined ? 62 : r.note ? 60 : 46)), H = hs.reduce((a, n) => a + n, 0)
+  let s = panel(y, w, H), at = y
+  list.forEach((r, i) => {
+    const x = PAD + (r.c ? 20 : 0), base = at + 29
+    if (i > 0) s += `<path d="M${PAD},${f(at)}H${f(w)}" stroke="var(--line)"/>`
+    if (r.c) s += `<circle cx="${PAD + 5}" cy="${f(base - 5)}" r="5.5" fill="var(--${r.c})"/>`
+    s += text(x, base, fit(r.name, 15, w - PAD - x - wide(r.value, 15, 600) - 16)) + text(w - PAD, base, r.value, { w: 600, a: 'end' })
+    if (r.note) s += text(x, base + 19, fit(r.note, 13, w - PAD - x), { s: 13, c: 'soft' })
+    if (r.part !== undefined) s += rect(x, base + 13, w - PAD - x, 6, 'track', 3) + rect(x, base + 13, Math.max(6, r.part * (w - PAD - x)), 6, r.c ?? 'ink', 3)
+    at += hs[i]!
+  })
+  return { svg: s, end: at }
+}
+const caption = (t: string, y: number, w: number): { svg: string; end: number } => (t ? para(PAD, y, t, w - 2 * PAD, { s: 13, c: 'soft' }) : { svg: '', end: y - 22 })
+const label = (t: string, y: number): string => text(PAD, y, t, { w: 600, c: 'soft' })
+/** What a page has found, and what is behind it. */
+const head = (says: string, why: string, w: number): { svg: string; end: number } => {
+  const a = para(0, 28, says, w, { s: 28, w: 700 }, 1.16)
+  if (!why) return a
+  const b = para(0, a.end + 28, why, Math.min(w, 620), { s: 16, c: 'soft' }, 1.4)
+  return { svg: a.svg + b.svg, end: b.end }
 }
 
-type Day = { date: string; usd: number }
-type Month = { list: Day[]; today: { usd: number }; week: { usd: number }; all: { usd: number; reread: number; fresh: number; reply: number; long: number }; since: string; known: number }
+// ---------------------------------------------------------------- words for times
 
-const sayDate = (date: string): string => new Date(`${date}T12:00`).toLocaleDateString('en-US', { day: 'numeric', month: 'short' })
+const messages = (n: number): string => `${n} message${n === 1 ? '' : 's'}`
+const NB = '\u00a0' // keeps a time on one line
+const midnight = (t: number): number => new Date(t).setHours(0, 0, 0, 0)
+const daily = (t: number, now: number): string => { const away = Math.round((midnight(t) - midnight(now)) / DAY); return away === 0 ? 'today' : away === 1 ? 'tomorrow' : new Date(t).toLocaleDateString('en-US', { weekday: 'long' }) }
+const clock = (t: number): string => new Date(t).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }).toLowerCase().replace(':00', '').replace(/\s/, NB)
+/** "tomorrow around noon". To the nearest hour on this clock, not in UTC: India is half an hour off. */
+export const around = (t: number, now: number): string => {
+  const d = new Date(t + HOUR / 2)
+  d.setMinutes(0, 0, 0)
+  const h = d.getHours()
+  return `${daily(+d, now)} around${NB}${h === 12 ? 'noon' : h === 0 ? 'midnight' : `${h % 12 || 12}${NB}${h < 12 ? 'am' : 'pm'}`}`
+}
+/** "on Tuesday", or with the time where it is near. */
+const onDay = (t: number, now: number): string => { const x = daily(t, now); return x === 'today' || x === 'tomorrow' ? `${x} at${NB}${clock(t)}` : `on ${x}` }
+const short = (t: number): string => new Date(t).toLocaleDateString('en-US', { weekday: 'short', day: 'numeric', month: 'short' })
+const span = (ms: number): string => { const isDays = ms >= 1.5 * DAY, n = Math.max(1, Math.round(ms / (isDays ? DAY : HOUR))); return `${n} ${isDays ? 'day' : 'hour'}${n === 1 ? '' : 's'}` }
 
-/** The last 30 days, from the first one kept. */
-function month(d: Pick<Board, 'at' | 'days'>): Month {
+// ---------------------------------------------------------------- what the numbers say
+
+type Day = { key: string; at: number; usd: number; reread: number; fresh: number; reply: number }
+function lastDays(d: Data, n: number): Day[] {
   const noon = new Date(d.at).setHours(12, 0, 0, 0)
-  const keys = Array.from({ length: 30 }, (_, i) => dayKey(noon - (29 - i) * DAY))
-  const from = Math.max(0, keys.findIndex(x => d.days[x] !== undefined))
-  const list = keys.slice(d.days[keys[from]!] === undefined ? 29 : from).map(date => ({ date, usd: d.days[date]?.usd ?? 0 }))
-  const sum = (some: string[]) => some.reduce((a, x) => { const q = d.days[x]; return q ? { usd: a.usd + q.usd, reread: a.reread + q.reread, fresh: a.fresh + q.fresh, reply: a.reply + q.reply, long: a.long + q.long } : a }, { usd: 0, reread: 0, fresh: 0, reply: 0, long: 0 })
-  const known = list.length
-  return { list, today: sum(keys.slice(-1)), week: sum(keys.slice(-7)), all: sum(keys), known, since: known === 1 ? 'today' : known >= 29 ? 'in the last 30 days' : `since ${sayDate(list[0]!.date)}` }
+  return Array.from({ length: n }, (_, i) => { const at = noon - (n - 1 - i) * DAY, key = dayKey(at), q = d.days[key]; return { key, at, usd: q?.usd ?? 0, reread: q?.reread ?? 0, fresh: q?.fresh ?? 0, reply: q?.reply ?? 0 } })
+}
+/** Today against the middle one of the days before it that had any work: a few huge days do not move it. */
+export function today(d: Pick<Board, 'at' | 'days'>): { usd: number; usual: number; known: number; times: number } {
+  const all = lastDays(d as Data, 30), past = all.slice(0, -1).map(q => q.usd).filter(n => n > 0).sort((a, b) => a - b)
+  const usual = past[past.length >> 1] ?? 0, now = all.at(-1)!.usd
+  return { usd: now, usual, known: past.length, times: usual > 0 ? now / usual : 0 }
+}
+/** Under this many days there is no usual one. */
+const FEW_DAYS = 3
+/** Under this many messages, or replies, a share says nothing. */
+const FEW_MESSAGES = 10, FEW_REPLIES = 30
+
+type Held = { total: number; n: number; by: { t: ModelTier; n: number }[]; weak: number; weakBy: { t: ModelTier; n: number }[]; stay: { t: ModelTier; n: number }[]; on: string; size: number }
+/** Messages by the model the router had in mind and the one that ran: `n` ran on a bigger one, `weak` on a smaller one. */
+function held(d: Pick<Board, 'routes'>): Held {
+  const sum = (list: Board['routes']) => list.reduce((a, r) => a + r.n, 0)
+  const by = (list: Board['routes']) => TIERS.map(t => ({ t, n: sum(list.filter(r => r.needed === t)) })).filter(q => q.n > 0)
+  const over = d.routes.filter(r => rank(r.needed) < rank(r.ran)), under = d.routes.filter(r => rank(r.needed) > rank(r.ran)), from = [...new Set(over.map(r => r.ran))]
+  return { total: sum(d.routes), n: sum(over), by: by(over), weak: sum(under), weakBy: by(under), stay: by(d.routes.filter(r => r.needed === r.ran)), on: from.length === 1 ? `on ${NAME[from[0]!]}` : 'where they were', size: sum(over.filter(r => r.why === 'size')) }
 }
 
-/** A bar a day, today lit; the pointer reads each one out. */
-function bars(m: Month, x: number, base: number, w: number, H: number): string {
-  const step = Math.min(46, w / m.list.length), max = Math.max(1, ...m.list.map(q => q.usd))
-  return `<g class="sky">${m.list.map((q, i) => {
-    const h = Math.max(2, (q.usd / max) * H)
-    return `<g class="b"><rect x="${f(x + i * step)}" y="${f(base - H)}" width="${f(step)}" height="${f(H)}" fill="transparent"/><rect class="rise" x="${f(x + i * step + 1)}" y="${f(base - h)}" width="${f(step - 2)}" height="${f(h)}" rx="1.5" fill="${i === m.list.length - 1 ? 'var(--ink)' : 'var(--mute)'}"/>${text(x, base + 20, `${sayDate(q.date)}: ${usd(q.usd)}`, { size: 13, cls: 'r' })}</g>`
-  }).join('')}${text(x, base + 20, m.known === 1 ? 'Today' : `Each day since ${sayDate(m.list[0]!.date)}`, { size: 13, fill: 'var(--soft)', cls: 'd' })}</g>`
+type Chat = { size: number; window: number; tier: ModelTier; long: number; isLong: boolean; setup: { name: string; tokens: number }[]; base: number }
+/** Setup in plain words: the names /context has for it, gathered into a few. */
+const plainly = (name: string): string => (/system prompt/i.test(name) ? "Claude's own instructions" : /memory/i.test(name) ? 'Your instructions' : /skill/i.test(name) ? 'Skills' : /tool|mcp|agent/i.test(name) ? 'Tools and connectors' : name)
+function chatOf(d: Data): Chat {
+  const last = d.chat.at(-1), tier = last?.tier ?? 'opus', size = d.size ?? last?.ctx ?? 0, long = longFrom(tier, d.longAt > 0 ? d.longAt : undefined)
+  const sums = new Map<string, number>()
+  for (const i of d.setup?.items ?? []) sums.set(plainly(i.name), (sums.get(plainly(i.name)) ?? 0) + i.tokens)
+  const base = d.setup?.base ?? 0, listed = [...sums.values()].reduce((a, n) => a + n, 0)
+  if (base - listed > 500) sums.set('Everything else', base - listed)
+  const isSplit = base > 0 && size > base * 1.05
+  // Nothing said yet: what loads by itself is no chat.
+  const isNew = last === undefined && !isSplit
+  return { size: isNew ? 0 : size, window: Math.max(d.window ?? 0, 200_000), tier, long, isLong: size >= long, setup: isSplit ? [...sums].map(([name, tokens]) => ({ name, tokens })).sort((a, b) => b.tokens - a.tokens) : [], base: isSplit ? base : 0 }
 }
-
-// ---------------------------------------------------------------- which model ran what
-
-/** What the router would have picked on the left, what ran on the right. Only the jobs that went elsewhere are in color. */
-function routes(d: Data, x: number, y: number, w: number): Part {
-  const total = d.routes.reduce((n, r) => n + r.n, 0)
-  const rank = (t: ModelTier) => TIERS.indexOf(t)
-  const sum = (list: Route[]) => list.reduce((n, r) => n + r.n, 0)
-  const over = d.routes.filter(r => rank(r.needed) > rank(r.ran)), under = d.routes.filter(r => rank(r.needed) < rank(r.ran))
-  const n = sum(over), size = sum(over.filter(r => r.why === 'size')), less = sum(under)
-  const count = (side: 'needed' | 'ran', t: ModelTier) => sum(d.routes.filter(r => r[side] === t))
-  if (n + less === 0) {
-    const head = heading(x, y, w, `Your last ${total} messages all ran on the model the router picked`, 'None were held back by the size of a chat.')
-    const top = y + head.h + 26, tall = w > 520 ? 150 : 44
-    let at = x, out = head.svg
-    for (const t of [...TIERS].reverse()) {
-      const c = count('ran', t), bw = (c / total) * w
-      if (c === 0) continue
-      out += `<rect class="grow" x="${f(at)}" y="${f(top)}" width="${f(Math.max(2, bw - 2))}" height="${tall}" rx="2" fill="var(--${t})"/>`
-      at += bw
-    }
-    const shown = [...TIERS].reverse().filter(t => count('ran', t) > 0)
-    shown.forEach((t, i) => { const cx = x + (i * w) / Math.max(4, shown.length); out += `<circle cx="${f(cx + 5)}" cy="${f(top + tall + 23)}" r="5" fill="var(--${t})"/>` + text(cx + 16, top + tall + 28, NAME[t], { size: 14, fill: 'var(--soft)' }) + text(cx, top + tall + 56, String(count('ran', t)), { size: 26, din: true, weight: 700 }) })
-    return { ...head, svg: out, h: top + tall + 62 - y }
-  }
-  const from = [...new Set(over.map(r => r.ran))], on = from.length === 1 ? `on ${NAME[from[0]!]}` : 'where they were'
-  const reason = n === 0 ? '' : size === n ? `The router kept them ${on} because the chat was too big to switch cheaply. Small jobs cost less in a fresh chat.` : size > 0 ? `${size} stayed ${on} because the chat was too big to switch cheaply. You chose the rest.` : 'You kept those on the model you had chosen.'
-  const also = less > 0 ? `${n > 0 ? ' ' : ''}${less} ran on a smaller model than the router would pick.` : ''
-  const head = heading(x, y, w, n > 0 ? `${n} of your last ${total} messages could have used a cheaper model` : `${less} of your last ${total} messages may have needed a stronger model`, reason + also)
-  const NODE = 9, GAP = 22, top0 = y + head.h + 48
-  const lx = x + 92, rx = x + w - 92
-  const some = (side: 'needed' | 'ran') => TIERS.filter(t => count(side, t) > 0)
-  const most = Math.max(some('needed').length, some('ran').length)
-  const H = (w > 520 ? 270 : 200) + (most - 2) * GAP, scale = (H - (most - 1) * GAP) / total
-  const nodes = (side: 'needed' | 'ran') => {
-    let at = top0
-    return new Map(some(side).map(t => { const h = Math.max(3, count(side, t) * scale), room = Math.max(h, 20); const o = { y: at + (room - h) / 2, h, used: 0 }; at += room + GAP; return [t, o] as const }))
-  }
-  const L = nodes('needed'), R = nodes('ran')
-  let defs = '', still = '', moved = '', labels = ''
-  const ordered = [...d.routes].sort((a, b) => rank(a.needed) - rank(b.needed) || rank(a.ran) - rank(b.ran))
-  const m = (lx + rx) / 2
-  for (const r of ordered) {
-    const a = L.get(r.needed)!, b = R.get(r.ran)!, h = Math.max(2, r.n * scale)
-    const ya = a.y + a.used, yb = b.y + b.used
-    a.used += h; b.used += h
-    const id = `mr-${r.needed}-${r.ran}`, isSame = r.needed === r.ran
-    if (!isSame) defs += `<linearGradient id="${id}" gradientUnits="userSpaceOnUse" x1="${f(lx)}" x2="${f(rx)}"><stop offset=".45" stop-color="var(--${r.needed})"/><stop offset=".95" stop-color="var(--${r.ran})"/></linearGradient>`
-    const band = `<path class="flow" d="M${f(lx)},${f(ya)}C${f(m)},${f(ya)} ${f(m)},${f(yb)} ${f(rx)},${f(yb)}V${f(yb + h)}C${f(m)},${f(yb + h)} ${f(m)},${f(ya + h)} ${f(lx)},${f(ya + h)}Z" fill="${isSame ? 'var(--band)' : `url(#${id})`}"><title>${r.n} messages: ${NAME[r.needed]} would do, ${NAME[r.ran]} ran it</title></path>`
-    if (isSame) still += band
-    else {
-      moved += band
-      if (h >= 20) labels += text(lx + 16, ya + h / 2 + 7, String(r.n), { size: 21, din: true, weight: 700, fill: '#fff' })
-    }
-  }
-  for (const [side, map] of [['needed', L], ['ran', R]] as const) {
-    const isLeft = side === 'needed', cx = isLeft ? lx - NODE - 12 : rx + NODE + 12
-    for (const [t, o] of map) {
-      const my = o.y + o.h / 2, num = String(count(side, t))
-      labels += `<rect x="${f(isLeft ? lx - NODE : rx)}" y="${f(o.y)}" width="${NODE}" height="${f(o.h)}" fill="var(--${t})"/>`
-      labels += o.h >= 34
-        ? text(cx, my - 1, num, { size: 26, din: true, weight: 700, end: isLeft }) + text(cx, my + 17, NAME[t], { size: 14, fill: 'var(--soft)', end: isLeft })
-        : `<text x="${f(cx)}" y="${f(my + 6)}" font-size="14" fill="var(--soft)"${isLeft ? ' text-anchor="end"' : ''}><tspan font-family="${DIN}" font-size="20" font-weight="700" fill="var(--ink)">${num}</tspan> ${NAME[t]}</text>`
-    }
-  }
-  const caps = text(x, top0 - 18, 'The router would pick', { size: 13.5, fill: 'var(--soft)' }) + text(x + w, top0 - 18, 'What ran', { size: 13.5, fill: 'var(--soft)', end: true })
-  return { ...head, svg: `<defs>${defs}</defs>${head.svg}${caps}<g class="wipe">${still}${moved}</g>${labels}`, h: head.h + 48 + H + 6 }
-}
-
-// ---------------------------------------------------------------- what it goes on
-
-/** What the money bought, and how the days compare. */
-function spend(d: Data, x: number, y: number, w: number): Part {
-  const m = month(d), s = m.all
-  const plan = d.limits.length > 0 ? ' Your plan does not bill you this.' : ''
-  const long = s.long > 0 ? ` ${pct(s.long, s.reread)}% of it was in chats over ${k(d.longAt > 0 ? d.longAt : longFrom('opus'))} tokens.` : ''
-  const when30 = m.known === 1 ? 'Today' : m.known >= 29 ? 'Last 30 days' : `Since ${sayDate(m.list[0]!.date)}`
-  const head = heading(x, y, w, `Re-reading chats is ${pct(s.reread, s.usd)}% of your usage`, `${when30} at API prices, helper agents included.${plan}${long}`)
-  const rows = [['Re-reading chats', s.reread, 'var(--ink)'], ['New files and results', s.fresh, 'var(--soft)'], ["Claude's replies", s.reply, 'var(--soft)']] as const
-  let at = y + head.h + 30, out = head.svg
-  const most = Math.max(...rows.map(r => r[1]), 0.01)
-  for (const [label, n, fill] of rows) {
-    out += text(x, at, label, { size: 14 }) + text(x + w, at, usd(n), { size: 18, din: true, weight: 700, end: true })
-    out += `<rect class="grow" x="${f(x)}" y="${f(at + 9)}" width="${f(Math.max(3, (n / most) * w))}" height="8" rx="2" fill="${fill}"/>`
-    at += 46
-  }
-  // One day is no comparison: its sum says it all.
-  const base = m.known > 1 ? at + 64 : at - 36
-  if (m.known > 1) out += bars(m, x, base, w, 58)
-  const sums = [['Today', m.today.usd], ...(m.known > 2 ? [[m.known >= 7 ? 'Last 7 days' : when30, m.week.usd]] : []), ...(m.known > 7 ? [[when30, s.usd]] : [])] as [string, number][]
-  sums.forEach(([label, n], i) => { const cx = x + (i * w) / 3; out += text(cx, base + 58, usd(n), { size: 22, din: true, weight: 700 }) + text(cx, base + 76, label, { size: 13, fill: 'var(--soft)' }) })
-  return { ...head, svg: out, h: base + 80 - y }
-}
-
-// ---------------------------------------------------------------- the open chat
-
-/** The open chat, a bar for each message, as tall as what Claude had to re-read. Then the fork: go on, or compact. */
-function skyline(d: Data, x: number, y: number, w: number): Part {
-  const all = d.chat, last = all.at(-1)
-  if (!last) return heading(x, y, w, 'This chat is just starting', 'Its size shows here after the first reply.')
-  // Everything below is worked out from the last 40 messages, however many fit on the page.
-  const AHEAD = 12, recent = all.slice(-40)
-  const longAt = (t: ModelTier) => longFrom(t, d.longAt > 0 ? d.longAt : undefined), LONG = longAt(last.tier)
+const AHEAD = 12
+/** How much less the next messages re-read if the chat is compacted first, in percent. Compacting is not free. */
+export function saving(d: Data): number {
+  const c = chatOf(d), recent = d.chat.slice(-40)
+  if (recent.length === 0) return 0
   const steps = recent.reduce((a, m) => a + m.calls, 0) / recent.length
   const each = recent.slice(1).map((m, i) => m.ctx - recent[i]!.ctx).filter(n => n > 0).reduce((a, n) => a + n, 0) / recent.length
-  const AFTER = Math.min(d.after ?? 120_000, last.ctx)
-  const read = (ctx: number) => (ctx * priceOf(last.tier, ctx).read) / 1e6
-  const go = (from: number, n = AHEAD) => Array.from({ length: n }, (_, i) => from + each * (i + 1))
-  const cost = (from: number) => go(from).reduce((a, c) => a + read(c) * steps, 0)
-  // Compacting is not free: one more read, a summary written, and the shorter chat stored again.
-  const once = compactCost(last.tier, last.ctx)
-  const asIs = cost(last.ctx), compacted = once + cost(AFTER)
-  const isLong = last.ctx >= LONG
-  const pays = isLong && asIs - compacted >= 1
-  const a = usd(read(last.ctx) * steps), b = usd(read(AFTER) * steps)
-  const head = isLong
-    ? heading(x, y, w, `This chat is carrying ${k(last.ctx)} tokens`, `Claude re-reads all of it each time it acts${steps >= 1.5 ? `, about ${Math.round(steps)} times a message` : ''}. At API prices that is ${a} a message${pays ? `, or ${b} once compacted` : ''}.`)
-    : heading(x, y, w, `This chat is a good size at ${k(last.ctx)} tokens`, `${read(last.ctx) * steps < 0.01 ? 'Re-reading it costs next to nothing' : `Re-reading it takes about ${a} of each message, at API prices`}. Think about compacting from about ${k(LONG)}.`)
-  const ahead = pays ? AHEAD : 0
-  const AXIS = 44, pw = w - AXIS
-  const step = Math.max(5.5, Math.min(w >= 700 ? 24 : 16, pw / (all.length + ahead + (ahead ? 1 : 0))))
-  const shown = all.slice(-Math.floor(pw / step - ahead - (ahead ? 1 : 0) + 0.001))
-  const H = w >= 700 ? 200 : 150, top = y + head.h + 46, base = top + H
-  const max = Math.max(...shown.map(m => m.ctx), ...(ahead ? go(last.ctx) : []), 100_000) * 1.02
-  const Yh = (n: number) => (n / max) * H
-  let out = head.svg
-  const tick = max > 600_000 ? 300_000 : max > 250_000 ? 100_000 : 50_000
-  for (let t = tick; t < max; t += tick) out += `<path d="M${f(x)},${f(base - Yh(t))}H${f(x + pw)}" stroke="var(--line)"/>` + text(x + w, base - Yh(t) + 4, k(t), { size: 12.5, fill: 'var(--soft)', end: true })
-  out += '<g class="sky">'
-  const bar = (bx: number, n: number, t: ModelTier) => {
-    const h = Math.max(2, Yh(n)), cut = Yh(longAt(t)), low = Math.min(h, cut)
-    return `<rect class="rise" x="${f(bx + 0.75)}" y="${f(base - low)}" width="${f(step - 1.5)}" height="${f(low)}" fill="var(--${t})"/>` + (h > cut + 1.5 ? `<rect class="rise" x="${f(bx + 0.75)}" y="${f(base - h)}" width="${f(step - 1.5)}" height="${f(h - cut - 1.5)}" fill="var(--slow)"/>` : '')
-  }
-  shown.forEach((m, i) => {
-    const bx = x + i * step, nth = all.length - shown.length + i + 1
-    out += `<g class="b"><rect x="${f(bx)}" y="${f(top - 10)}" width="${f(step)}" height="${f(H + 10)}" fill="transparent"/>${bar(bx, m.ctx, m.tier)}${text(x, top - 20, `Message ${nth}: ${k(m.ctx)} tokens on ${NAME[m.tier]}, ${usd(m.usd)}`, { size: 14, weight: 600, cls: 'r' })}</g>`
-  })
-  out += `<g class="d">${text(x, top - 20, 'A bar for each message, as tall as the chat was.', { size: 14, fill: 'var(--soft)' })}</g></g>`
-  let free = -1e9
-  const stop = x + shown.length * step
-  shown.forEach((m, i) => {
-    const mx = x + i * step
-    if (m.after === undefined || i === 0 || mx < free) return
-    out += `<path d="M${f(mx)},${f(base + 4)}l4,7h-8Z" fill="var(--soft)"/>`
-    free = mx + 12
-    if (mx + 78 < (ahead ? stop : x + pw)) { out += text(mx + 8, base + 14, 'Compacted', { size: 13, fill: 'var(--soft)' }); free = mx + 88 }
-  })
-  if (ahead) {
-    const fx = stop + step
-    const ghost = (from: number, fill: string) => { go(from).forEach((n, i) => { out += `<rect x="${f(fx + i * step + 0.75)}" y="${f(base - Yh(n))}" width="${f(step - 1.5)}" height="${f(Yh(n))}" fill="${fill}"/>` }) }
-    ghost(last.ctx, 'var(--mute)'); ghost(AFTER, 'var(--ink)')
-  }
-  const used = TIERS.filter(t => shown.some(m => m.tier === t))
-  const items: [string, string][] = [
-    ...used.map((t): [string, string] => [`var(--${t})`, NAME[t]]),
-    ...(shown.some(m => m.ctx > longAt(m.tier)) ? [['var(--slow)', `Over ${k(LONG)}`] as [string, string]] : []),
-    ...(ahead ? [['var(--mute)', `Next ${AHEAD} messages as is: about ${about(asIs)}`], ['var(--ink)', `Compacted first: about ${about(compacted)}`]] as [string, string][] : []),
-  ]
-  let lx = x, ly = base + 46
-  for (const [fill, says] of items) {
-    const iw = says.length * 7 + 44
-    if (lx > x && lx + iw - 24 > x + w) { lx = x; ly += 24 }
-    out += `<rect x="${f(lx)}" y="${f(ly - 10)}" width="11" height="11" fill="${fill}"/>` + text(lx + 19, ly, says, { size: 14 })
-    lx += iw
-  }
-  return { ...head, svg: out, h: ly + 6 - y }
+  const cost = (from: number) => Array.from({ length: AHEAD }, (_, i) => { const n = Math.min(c.window, from + each * (i + 1)); return ((n * priceOf(c.tier, n).read) / 1e6) * steps }).reduce((a, n) => a + n, 0)
+  const asIs = cost(c.size)
+  return asIs > 0 ? Math.round((100 * (asIs - cost(Math.min(d.after ?? 120_000, c.size)) - compactCost(c.tier, c.size))) / asIs) : 0
 }
+/** Compacting is offered where it pays, while there is still something to spare. */
+const offersOf = (d: Data): boolean => chatOf(d).isLong && saving(d) >= 20 && !d.limits.some(l => l.used >= 100)
+const share = (p: number): string => (p >= 70 ? 'over two thirds' : p >= 58 ? 'over half' : p >= 46 ? 'about half' : p >= 38 ? 'about 40%' : p >= 29 ? 'about a third' : `about ${Math.round(p / 5) * 5}%`)
 
-// ---------------------------------------------------------------- how the models do, and what loads first
-
-/** Under this many judged replies a share says nothing. */
-const ENOUGH = 30
-
-function trust(d: Data, x: number, y: number, w: number): Part {
-  const known = [...d.models].filter(m => m.judged >= ENOUGH).sort((a, b) => b.judged - a.judged)
-  const lead = known[0]
-  const head = heading(x, y, w, lead ? `You corrected ${NAME[lead.tier]} on about ${pct(lead.corrected, lead.judged)}% of replies` : 'Still learning how each model does for you', 'Of the replies the router could judge from your answers. Each model gets different work, so compare with care.')
-  let at = y + head.h + 30, out = head.svg
-  for (const m of [...d.models].sort((a, b) => b.judged - a.judged)) {
-    const runs = m.passed + m.failed
-    const judged = m.judged >= ENOUGH ? `${m.judged} judged` : `Only ${m.judged} so far, shows at ${ENOUGH}`
-    out += `<circle cx="${f(x + 6)}" cy="${f(at - 5)}" r="6" fill="var(--${m.tier})"/>` + text(x + 22, at, NAME[m.tier], { size: 14, weight: 600 })
-    out += text(x + 92, at, runs >= 20 && w > 330 ? `${judged}, ${pct(m.passed, runs)}% of tests passed` : judged, { size: 14, fill: 'var(--soft)' })
-    out += m.judged >= ENOUGH ? text(x + w, at + 1, `${pct(m.corrected, m.judged)}%`, { size: 20, din: true, weight: 700, end: true }) : ''
-    at += 32
-  }
-  return { ...head, svg: out, h: at - y - 12 }
+type State = 'spent' | 'short' | 'close' | 'early' | 'fine' | 'open'
+const ORDER: readonly State[] = ['spent', 'short', 'close', 'fine', 'early', 'open']
+/** Whether a limit lasts until it resets. `runsOutAt` is the pace's own answer; early in a window there is none. */
+export function outlook(l: BoardLimit, now: number): { state: State; out?: number } {
+  if (l.used >= 100) return { state: 'spent' }
+  const isTimed = l.start !== undefined && l.end !== undefined, all = isTimed ? l.end! - l.start! : 0
+  if (isTimed && l.runsOutAt !== undefined && l.used >= 15 && l.runsOutAt < l.end! - all * 0.03) return { state: 'short', out: l.runsOutAt }
+  if (l.used >= 90) return { state: 'close' }
+  return { state: !isTimed ? 'open' : now - l.start! < all * 0.1 ? 'early' : 'fine' }
 }
+/** The limits, the one that needs you most first. */
+const ranked = (d: Data): BoardLimit[] => [...d.limits].sort((a, b) => ORDER.indexOf(outlook(a, d.at).state) - ORDER.indexOf(outlook(b, d.at).state) || b.used - a.used)
 
-const SHADES = [1, 0.8, 0.66, 0.55, 0.46, 0.38]
-
-function setup(d: Data, x: number, y: number, w: number): Part {
-  const s = d.setup!
-  const head = heading(x, y, w, `${k(s.base)} tokens load before you type`, 'In this project: tools, skills and instructions, re-read each time Claude acts.')
-  const items = s.items.slice(0, 5), rest = s.base - items.reduce((a, i) => a + i.tokens, 0)
-  const parts = rest > 500 ? [...items, { name: 'Everything else', tokens: rest }] : items
-  let at = y + head.h + 22, out = head.svg, bx = x
-  parts.forEach((i, n) => { const iw = (i.tokens / s.base) * w; out += `<rect x="${f(bx)}" y="${f(at)}" width="${f(Math.max(1, iw - 2))}" height="16" rx="2" fill="var(--ink)" fill-opacity="${SHADES[n]}"><title>${esc(i.name)}: ${k(i.tokens)}</title></rect>`; bx += iw })
-  const idle = s.unused.slice(0, 3)
-  const waste = idle.length > 0 ? `Not used in weeks: ${idle.map(u => `${u.name} (${k(u.tokens)})`).join(', ')}. Turn off what you don't need.` : ''
-  if (w <= 420) {
-    const a = lines(x, at + 40, `Largest: ${parts.slice(0, 2).map(i => `${i.name} ${k(i.tokens)}`).join(', ')}.`, 14, w)
-    const b = waste ? lines(x, at + 44 + a.h, waste, 14, w) : { svg: '', h: 0 }
-    return { ...head, why: waste ? `${head.why} ${waste}` : head.why, svg: out + a.svg + b.svg, h: at + 28 + a.h + b.h - y }
-  }
-  at += 42
-  parts.forEach((i, n) => {
-    const col = n % 2, cx = x + col * (w / 2 + 12), cw = w / 2 - 12
-    out += `<rect x="${f(cx)}" y="${f(at - 10)}" width="10" height="10" rx="2" fill="var(--ink)" fill-opacity="${SHADES[n]}"/>` + text(cx + 18, at, i.name, { size: 14 }) + text(cx + cw, at, k(i.tokens), { size: 16, din: true, weight: 700, end: true })
-    if (col === 1 || n === parts.length - 1) at += 27
-  })
-  if (waste) { const b = lines(x, at + 6, waste, 14, w); out += b.svg; at += b.h + 6 }
-  return { ...head, why: waste ? `${head.why} ${waste}` : head.why, svg: out, h: at - y - 10 }
-}
-
-// ---------------------------------------------------------------- the page
-
-const CSS = (theme: Theme, moves: boolean): string => {
-  const vars = theme === 'dark' ? `svg{${DARK}}` : theme === 'light' ? `svg{${LIGHT}}` : `svg{${DARK}}@media(prefers-color-scheme:light){svg{${LIGHT}}}`
-  // The still page is the finished page: movement only ever plays over it, once, on opening.
-  const play = '@media(prefers-reduced-motion:no-preference){.wipe{animation:w .8s ease-out}.rise{animation:w .6s ease-out}.grow{animation:g .6s cubic-bezier(.2,.7,.2,1);transform-box:fill-box}}@keyframes w{from{opacity:.15}}@keyframes g{from{transform:scaleX(.2)}}'
-  return `<style>${vars}.r{opacity:0}.b:hover .r{opacity:1}.b:hover .rise{fill:var(--ink)}.sky:hover .d{opacity:0}.flow:hover{filter:brightness(1.15)}${moves ? play : ''}</style>`
-}
-
-export type Theme = 'auto' | 'dark' | 'light'
-
-const sheet = (w: number, h: number, body: string, css: string, id: string): string =>
-  `<svg xmlns="http://www.w3.org/2000/svg" width="${f(w)}" height="${f(h)}" viewBox="0 0 ${f(w)} ${f(h)}" font-family="${UI}">${css}<clipPath id="${id}"><rect width="${f(w)}" height="${f(h)}" rx="14"/></clipPath><g clip-path="url(#${id})"><rect width="${f(w)}" height="${f(h)}" fill="var(--bg)"/>${body}</g></svg>`
-
-export type Finding = { says: string; why: string }
-/** `topH` and `restH`: how tall each is drawn. An app gives a drawing that does not say a box 150 pixels high. */
-export type Page = { top: string; topH: number; rest: string; restH: number; findings: Finding[]; isLong: boolean }
-
-/** Two drawings: where you stand, then why. The app's own buttons sit between them. A section shows once it has something to say. */
-export function drawPage(board: Board, o: { width: number; longAt: number; moves?: boolean; theme?: Theme }): Page {
-  const d: Data = { ...board, longAt: o.longAt }
-  const w = o.width
-  const isWide = w >= 860
-  const M = isWide ? 40 : 22, G = isWide ? 46 : 36
-  const inner = w - 2 * M
-  const css = CSS(o.theme ?? 'auto', o.moves ?? false)
-  const band = limitBand(d, w, M)
-  const findings: Finding[] = band.says ? [{ says: band.says, why: band.why }] : []
-  let y = M, body = ''
-  const put = (p: Part): number => { body += p.svg; findings.push({ says: p.says, why: p.why }); return p.h }
-  const rule = () => { body += `<path d="M${M},${f(y)}H${f(w - M)}" stroke="var(--line)"/>`; y += G - 8 }
-
-  const isNew = d.chat.length === 0 && month(d).all.usd <= 0
-  const start: Draw = (x, y, w) => heading(x, y, w, 'Send a message and this page starts to fill', 'It will show what your chats cost to carry, when it is time to compact, and where your usage goes.')
-  const hasRoutes = d.routes.reduce((n, r) => n + r.n, 0) >= 10
-  const groups: [Draw[], number][] = [
-    [[isNew ? start : (x, y, w) => skyline(d, x, y, w)], 1],
-    [[...(hasRoutes ? [((x, y, w) => routes(d, x, y, w)) as Draw] : []), ...(month(d).all.usd > 0 ? [((x, y, w) => spend(d, x, y, w)) as Draw] : [])], 0.6],
-    [[...(d.setup !== null && d.setup.base > 0 ? [((x, y, w) => setup(d, x, y, w)) as Draw] : []), ...(d.models.some(m => m.judged >= ENOUGH) ? [((x, y, w) => trust(d, x, y, w)) as Draw] : [])], 0.6],
-  ]
-  let isFirst = true
-  for (const [list, split] of groups) {
-    if (list.length === 0) continue
-    if (!isFirst) rule()
-    isFirst = false
-    const [a, b] = list
-    if (a && b && isWide) {
-      const gap = 80, aw = (inner - gap) * split
-      y += Math.max(put(a(M, y, aw)), put(b(M + aw + gap, y, inner - gap - aw))) + G
-    } else {
-      list.forEach((draw, i) => { if (i > 0) rule(); y += put(draw(M, y, inner)) + G })
-    }
-  }
-  const last = d.chat.at(-1)
+type Stand = Finding & { state: State; out?: number; color: string; help: string; even?: number; used: number }
+/** Where a limit stands, what is behind it and, when it will not last, what helps. */
+function stand(d: Data, l: BoardLimit): Stand {
+  const { state, out } = outlook(l, d.at), now = d.at, isTimed = l.start !== undefined && l.end !== undefined
+  const back = isTimed ? onDay(l.end!, now) : ''
+  const says = { spent: 'Used up', short: out === undefined ? '' : `Runs out ${around(out, now)}`, close: 'Nearly used up', early: 'Just getting started', fine: 'On track', open: 'Room left' }[state]
+  const why = { spent: back && `It is back ${back}.`, short: out === undefined ? '' : `At this pace, ${span(l.end! - out)} before it resets ${back}.`, close: back && `But it resets first, ${back}.`, early: `Too early to tell a pace. It resets ${back}.`, fine: `At this pace it lasts until it resets ${back}.`, open: '' }[state]
+  const help = state !== 'short' ? '' : offersOf(d) ? 'A shorter chat will make it last longer.' : held(d).n > 0 ? 'Start small jobs in a new chat, where a cheaper model can take them.' : 'Shorter chats use less of it.'
   return {
-    top: band.h ? sheet(w, band.h, band.svg, css, 'mr-top') : '',
-    topH: Math.ceil(band.h),
-    rest: sheet(w, y - G + M, body, css, 'mr-rest'),
-    restH: Math.ceil(y - G + M),
-    findings,
-    isLong: last !== undefined && last.ctx >= longFrom(last.tier, o.longAt > 0 ? o.longAt : undefined),
+    state, says, why, help, ...(out === undefined ? {} : { out }),
+    color: state === 'spent' || (state === 'short' && l.used >= 90) ? 'bad' : state === 'short' || state === 'close' ? 'warn' : 'ok',
+    ...(isTimed ? { even: Math.max(0, Math.min(100, Math.round((100 * (now - l.start!)) / (l.end! - l.start!)))) } : {}),
+    // Never a full number before it is full.
+    used: l.used >= 100 ? 100 : Math.floor(l.used),
   }
 }
+
+// ---------------------------------------------------------------- the summary
+
+/** Side by side from here; under it the ring stands over its words. */
+const SIDE = 600
+
+/** The limit that needs you most, as a ring. The mark is where an even pace would be by now. */
+function limitHero(d: Data, l: BoardLimit, w: number): Drawn {
+  const p = stand(d, l), side = w >= SIDE
+  const D = side ? 232 : Math.min(224, w - 40), S = 24, R = (D - S) / 2, len = 2 * Math.PI * R
+  const cx = side ? PAD + D / 2 : w / 2, cy = (side ? 14 : 46) + D / 2
+  const at = (q: number, r: number) => { const a = (q / 100) * 2 * Math.PI - Math.PI / 2; return `${f(cx + r * Math.cos(a))},${f(cy + r * Math.sin(a))}` }
+  const isFull = l.used >= 100
+  // On top of the end of the ring the mark would only blur both.
+  const hasMark = p.even !== undefined && !isFull && Math.abs(p.even - l.used) >= 5 && p.state !== 'early'
+  const tick = hasMark ? `M${at(p.even!, R - S / 2 - 5)}L${at(p.even!, R + S / 2 + 5)}` : ''
+  // The round ends stay inside the amount, so 97% does not look closed.
+  const dash = isFull ? len : Math.max(0.1, (len * l.used) / 100 - S), turn = isFull ? -90 : (S / 2 / len) * 360 - 90
+  const ring = `<circle cx="${f(cx)}" cy="${f(cy)}" r="${f(R)}" fill="none" stroke="var(--track)" stroke-width="${S}"/>` + (l.used > 0 ? `<circle cx="${f(cx)}" cy="${f(cy)}" r="${f(R)}" fill="none" stroke="var(--${p.color})" stroke-width="${S}" stroke-linecap="round" stroke-dasharray="${f(dash)} ${f(len * 2)}" transform="rotate(${turn.toFixed(2)} ${f(cx)} ${f(cy)})"/>` : '')
+  let s = hasMark ? `${cut('pace', tick, 8)}<g mask="url(#pace)">${ring}</g>${mark(tick)}` : ring
+  s += `<text x="${f(cx)}" y="${f(cy + 15)}" text-anchor="middle" fill="var(--ink)" font-size="64" font-weight="600" letter-spacing="-2">${p.used}<tspan font-size="34" dx="2" font-weight="500">%</tspan></text>` + text(cx, cy + 40, 'used', { c: 'soft', a: 'middle' })
+  const even = hasMark ? `An even pace would be ${p.even}%` : ''
+  const mid = side ? undefined : ('middle' as const), x = side ? PAD + D + 40 : w / 2, room = side ? w - x - 8 : w - 16
+  // The words, one under another; written once to learn how tall they are.
+  const words = (y: number) => {
+    let q = y, out = ''
+    const add = (gap: number, t: string, o: T, lead: number) => { if (t) { const a = para(x, q + gap, t, room, { ...o, ...(mid ? { a: mid } : {}) }, lead); out += a.svg; q = a.end } }
+    if (side) { const name = fit(l.name, 15, room - 24, 600); out += text(x, q, name, { w: 600, c: 'soft' }) + chevron(x + wide(name, 15, 600) + 8, q - 5) }
+    add(side ? 42 : 0, p.says, { s: side ? 32 : 26, w: 650 }, 1.17)
+    add(side ? 31 : 28, p.why, { s: side ? 17 : 16, c: 'soft' }, 1.35)
+    add(side ? 32 : 30, p.help, { s: side ? 17 : 16, w: 500 }, 1.35)
+    if (even) { const mx = side ? x : x - (wide(even, 15) + 13) / 2; out += mark(`M${f(mx + 1.5)},${f(q + 21)}v15`) + text(mx + 13, q + 34, even, { c: 'soft' }); q += 38 }
+    return { out, end: q }
+  }
+  let h: number
+  if (side) { const tall = words(0).end + 11, y = Math.max(16, cy - tall / 2 + 11); s += words(y).out; h = Math.max(D + 30, y + tall) }
+  else {
+    const name = fit(l.name, 15, w - 60, 600), t = words(cy + D / 2 + 46)
+    s += text(w / 2 - 7, 18, name, { w: 600, c: 'soft', a: 'middle' }) + chevron(w / 2 + wide(name, 15, 600) / 2 + 2, 13) + t.out
+    h = t.end + 16
+  }
+  return { svg: doc(w, h, s, d.theme), h: Math.ceil(h), says: `${l.name}: ${p.used}% used. ${p.says}`, why: [p.why, p.help, even && `${even}.`].filter(Boolean).join(' ') }
+}
+
+/** Seven days, today in full ink, the usual day as a dashed line. */
+function week(d: Data, x: number, y: number, w: number, H: number): string {
+  const list = lastDays(d, 7), t = today(d), hasUsual = t.known >= FEW_DAYS, max = Math.max(...list.map(q => q.usd), hasUsual ? t.usual : 0, 0.01), step = w / 7, bw = Math.min(34, step - 6)
+  let bars = '', names = ''
+  list.forEach((q, i) => {
+    const h = Math.max(3, (q.usd / max) * H), bx = x + i * step + (step - bw) / 2, isNow = i === 6
+    bars += rect(bx, y + H - h, bw, h, isNow ? 'ink' : 'fill', 4)
+    names += text(bx + bw / 2, y + H + 18, new Date(q.at).toLocaleDateString('en-US', { weekday: 'narrow' }), { s: 12, c: isNow ? 'ink' : 'soft', w: isNow ? 600 : 400, a: 'middle' })
+  })
+  return names + (hasUsual ? usualLine(bars, x, y + H - (t.usual / max) * H, w) : bars)
+}
+const usualLine = (bars: string, x: number, y: number, w: number): string => { const path = `M${f(x)},${f(y)}H${f(x + w)}`; return `${cut('usual', path, 4)}<g mask="url(#usual)">${bars}</g><path d="${path}" stroke="var(--soft)" stroke-width="1.5" stroke-dasharray="4 4"/>` }
+
+/** No plan limit, as on an API key: the day's cost leads instead, or a welcome before there is any. */
+function costHero(d: Data, w: number): Drawn {
+  const t = today(d), side = w >= SIDE
+  if (t.usd <= 0 && t.known === 0) {
+    const says = 'Send a message and this page starts to fill', why = 'It will show how far your limit has come, how big your chat is, and where your usage goes.', hd = head(says, why, w)
+    return { svg: doc(w, hd.end + 14, hd.svg, d.theme), h: Math.ceil(hd.end + 14), says, why }
+  }
+  const why = t.known >= FEW_DAYS ? `At API prices. A usual day is ${usd(t.usual)}.` : 'At API prices.'
+  const b = para(PAD, 130, why, side ? w * 0.42 : w - 2 * PAD, { s: 17, c: 'soft' })
+  const s = text(PAD, 30, 'Today so far', { w: 600, c: 'soft' }) + chevron(PAD + wide('Today so far', 15, 600) + 8, 25) + text(PAD - 3, 100, usd(t.usd), { s: 68, w: 600 }) + b.svg + (side ? week(d, w * 0.52, 30, w * 0.48 - PAD, 96) : week(d, PAD, b.end + 28, w - 2 * PAD, 84))
+  const h = side ? 170 : b.end + 146
+  return { svg: doc(w, h, s, d.theme), h: Math.ceil(h), says: `${usd(t.usd)} today`, why }
+}
+
+/** What fills the open chat, against what fits. The mark is where a chat starts to be long; yellow is what lies past it. */
+function storage(c: Chat, x: number, y: number, w: number, H: number): { svg: string; end: number } {
+  const free = Math.max(0, c.window - c.size), X = (n: number) => (Math.min(n, c.window) / c.window) * w, a = c.base > 0 ? Math.max(4, X(c.base)) + 2 : 0, mx = x + X(c.long)
+  const hasMark = c.long < c.window * 0.98, tick = `M${f(mx)},${f(y - 5)}v${H + 10}`
+  const bar = `<g clip-path="url(#bar)">${rect(x, y, w, H, 'track')}${a ? rect(x, y, a - 2, H, 'fill') : ''}${rect(x + a, y, Math.max(3, X(Math.min(c.size, c.long)) - a), H, 'ink')}${c.isLong ? rect(mx, y, X(c.size) - X(c.long), H, 'warn') : ''}</g>`
+  let s = `<clipPath id="bar"><rect x="${f(x)}" y="${f(y)}" width="${f(w)}" height="${H}" rx="7"/></clipPath>`
+  if (hasMark) { const says = `Long from ${k(c.long)}`, isLate = mx + 9 + wide(says, 13) > x + w; s += `${cut('long', tick, 7)}<g mask="url(#long)">${bar}</g>${mark(tick)}${text(mx + (isLate ? -9 : 9), y - 9, says, { s: 13, c: 'soft', ...(isLate ? { a: 'end' } : {}) })}` }
+  else s += bar
+  const g = legend([...(a ? [['fill', 'Setup', k(c.base)] as const] : []), ['ink', 'Conversation', k(c.size - c.base)], ['track', free > 0 ? 'Free' : 'Full', free > 0 ? k(free) : '']], x, y + H + 28, w)
+  return { svg: s + g.svg, end: g.end }
+}
+
+/** `offerH`: how tall the strip that offers to compact is, at the foot of the card; 0 where it is not offered. */
+type ChatCard = Drawn & { offerH: number }
+/** The open chat as a storage bar. When it is long, what to do about it is underneath; the app's own button goes beside it. */
+function chatCard(d: Data, w: number): ChatCard {
+  const c = chatOf(d)
+  let s = text(PAD, 32, 'This chat', { w: 600, c: 'soft' }) + chevron(w - PAD - 5, 27)
+  if (c.size <= 0) return { svg: doc(w, 114, panel(0, w, 114) + s + text(PAD, 66, 'Just starting', { s: 28, w: 600 }) + text(PAD, 92, 'Its size shows here after the first reply.', { c: 'soft' }), d.theme), h: 114, says: 'This chat is just starting', why: '', offerH: 0 }
+  const b = storage(c, PAD, 104, w - 2 * PAD, 24)
+  s += figure(PAD, 67, k(c.size), `tokens, ${c.isLong ? 'which is long' : 'a good size'}`) + b.svg
+  let h = b.end + 22, offerH = 0, why = c.window > c.size ? `Room for ${k(c.window - c.size)} more.` : ''
+  if (offersOf(d)) {
+    why = 'Claude keeps a summary and drops the detail, so each message uses less of your limit.'
+    if (d.limits.length === 0) why = why.replace('uses less of your limit', 'costs less')
+    const top = b.end + 20, a = para(PAD, top + 53, why, w - 2 * PAD - 112, { s: 14, c: 'soft' })
+    s += `<path d="M${PAD},${f(top)}H${f(w - PAD)}" stroke="var(--line)"/>` + text(PAD, top + 32, 'Make this chat shorter', { w: 600 }) + a.svg
+    h = a.end + 20
+    offerH = h - top
+    why = `Make it shorter: ${why}`
+  }
+  return { svg: doc(w, h, panel(0, w, h) + s, d.theme), h: Math.ceil(h), says: `This chat holds ${k(c.size)} tokens, ${c.isLong ? 'which is long' : 'a good size'}`, why, offerH }
+}
+
+const hasRoutes = (d: Pick<Board, 'routes'>): boolean => held(d).total >= FEW_MESSAGES
+/** The pair of cards is as tall as the fuller one needs, and short while neither has anything to show. */
+const tallOf = (w: number, d: Data): number => (!hasRoutes(d) && today(d).known < FEW_DAYS ? 118 : w < 260 ? 232 : w < 340 ? 204 : 184)
+const cardTop = (title: string, x: number, w: number, H: number): string => panel(0, w, H) + text(x, 32, title, { w: 600, c: 'soft' }) + chevron(w - x - 5, 27)
+
+function modelCard(d: Data, w: number): Drawn {
+  const q = held(d), x = w < 230 ? 16 : PAD, H = tallOf(w, d), bw = w - 2 * x
+  let s = cardTop('Models', x, w, H)
+  if (!hasRoutes(d)) return { svg: doc(w, H, s + para(x, 66, 'Shows after about ten messages.', bw, { c: 'soft' }).svg, d.theme), h: H, says: 'Models', why: 'Shows after about ten messages.' }
+  const [n, after, what, by] = q.n > 0 ? ([String(q.n), `of ${q.total}`, 'messages looked right for a cheaper model', q.by] as const) : q.weak > 0 ? ([String(q.weak), `of ${q.total}`, 'messages looked too hard for the model that ran', q.weakBy] as const) : ([`All ${q.total}`, 'messages', 'ran on the model the router picked', q.stay] as const)
+  const a = para(x, 90, what, bw, { c: 'soft' }), y = Math.max(a.end + 22, w < 260 ? 0 : H - 78)
+  s += figure(x, 67, n, after) + a.svg + `<clipPath id="split"><rect x="${x}" y="${f(y)}" width="${f(bw)}" height="20" rx="6"/></clipPath><g clip-path="url(#split)">${rect(x, y, bw, 20, 'track')}`
+  let at = x
+  for (const i of by) { const iw = (i.n / q.total) * bw; s += rect(at, y, iw - 2, 20, i.t); at += iw }
+  s += '</g>' + legend(by.map(i => [i.t, NAME[i.t], String(i.n)] as const), x, y + 46, bw + 8).svg
+  return { svg: doc(w, H, s, d.theme), h: H, says: `${n} ${after} ${what}`, why: '' }
+}
+
+function usageCard(d: Data, w: number): Drawn {
+  const t = today(d), x = w < 230 ? 16 : PAD, H = tallOf(w, d), s = cardTop('Usage today', x, w, H)
+  if (t.known < FEW_DAYS) return { svg: doc(w, H, s + para(x, 66, 'Compares your days once there are a few.', w - 2 * x, { c: 'soft' }).svg, d.theme), h: H, says: 'Usage today', why: 'Compares your days once there are a few.' }
+  const [n, after] = t.times >= 1.15 ? [`${f(t.times)}×`, w < 260 ? 'a usual day' : 'a usual day already'] : t.times > 0.85 ? ['About', 'a usual day'] : [`${pct(t.usd, t.usual)}%`, 'of a usual day']
+  return { svg: doc(w, H, s + figure(x, 67, n, after) + week(d, x, 88, w - 2 * x, H - 130), d.theme), h: H, says: `Usage today: ${n} ${after}`, why: '' }
+}
+
+/** `chat.offerH` tells where the app's Compact button goes. No `usage` where the day's cost already leads. */
+export type Home = { hero: Drawn & { to: Detail }; chat: ChatCard; models: Drawn; usage?: Drawn; half: number }
+const dataOf = (b: Board, o: Options): Data => ({ ...b, longAt: o.longAt, theme: o.theme ?? 'auto' })
+
+export function drawHome(board: Board, o: Options): Home {
+  const d = dataOf(board, o), w = o.width, l = ranked(d)[0]
+  // Side by side while there is room for their words.
+  const half = l && w >= 390 ? Math.floor((w - 10) / 2) : w
+  return { hero: l ? { ...limitHero(d, l, w), to: 'limit' } : { ...costHero(d, w), to: 'week' }, chat: chatCard(d, w), models: modelCard(d, half), ...(l ? { usage: usageCard(d, half) } : {}), half }
+}
+
+/** The summary in words. */
+export function findings(board: Board, longAt: number): Finding[] {
+  const { hero, chat, models, usage } = drawHome(board, { width: 700, longAt })
+  const d = dataOf(board, { width: 700, longAt }), others = ranked(d).slice(1).map(l => `${l.name}: ${Math.floor(l.used)}% used.`).join(' ')
+  return [{ says: hero.says, why: [hero.why, others].filter(Boolean).join(' ') }, chat, ...(hasRoutes(d) ? [models] : []), ...(usage && today(d).known >= FEW_DAYS ? [usage] : [])].map(({ says, why }) => ({ says, why }))
+}
+
+// ---------------------------------------------------------------- the pages behind it
+
+const pageOf = (d: Data, w: number, body: string, h: number, says: string, why = ''): Drawn => ({ svg: doc(w, h + 2, body, d.theme), h: Math.ceil(h + 2), says, why })
+
+function limitPage(d: Data, w: number): Drawn {
+  const [l, ...rest] = ranked(d)
+  if (!l) return usagePage(d, w, 'week')
+  const p = stand(d, l), why = [p.why, p.help].filter(Boolean).join(' '), hd = head(p.says, why, w), isTimed = l.start !== undefined && l.end !== undefined
+  const list: Row[] = [{ name: 'Used', value: `${p.used}%` }, ...(isTimed ? [{ name: 'Even pace by now', value: `${p.even}%` }, { name: 'Resets', value: `${short(l.end!)}, ${clock(l.end!)}` }] : []), ...rest.map(o => ({ name: o.name, value: `${Math.floor(o.used)}% used` }))]
+  if (!isTimed) { const r = rows(list, hd.end + 28, w); return pageOf(d, w, hd.svg + r.svg, r.end, `${l.name}: ${p.says}`, why) }
+  const start = l.start!, stop = l.end!, now = d.at, isDays = stop - start > 2 * DAY
+  const top = hd.end + 28, H = 280, x0 = PAD, x1 = w - PAD, y0 = top + 44, y1 = top + H - 40
+  const X = (t: number) => x0 + ((t - start) / (stop - start)) * (x1 - x0), Y = (n: number) => y1 - (Math.min(100, n) / 100) * (y1 - y0)
+  let s = hd.svg + panel(top, w, H) + `<path d="M${f(x0)},${f(y0)}H${f(x1)}M${f(x0)},${f(y1)}H${f(x1)}" stroke="var(--line)"/>` + text(x0, y0 - 9, '100%', { s: 13, c: 'soft' })
+  s += `<path d="M${f(x0)},${f(y1)}L${f(x1)},${f(y0)}" stroke="var(--fill)" stroke-width="1.5" stroke-dasharray="4 4"/>`
+  if (X(now) < x0 + (x1 - x0) * 0.6) s += text(x1, Y(72), 'Even pace', { s: 13, c: 'soft', a: 'end' })
+  // Names in the middle of their own day, or hour.
+  const next = (t: number) => { const q = new Date(t); return isDays ? new Date(q.getFullYear(), q.getMonth(), q.getDate() + 1).getTime() : new Date(q.getFullYear(), q.getMonth(), q.getDate(), q.getHours() + 1).getTime() }
+  for (let t = start; t < stop; ) {
+    const to = Math.min(next(t), stop), q = new Date(t), isNow = now >= t && now < to
+    if (X(to) - X(t) > (isDays ? 28 : 44)) s += text((X(t) + X(to)) / 2, y1 + 22, isDays ? q.toLocaleDateString('en-US', { weekday: 'short' }) : q.toLocaleTimeString('en-US', { hour: 'numeric' }).toLowerCase(), { s: 13, c: isNow ? 'ink' : 'soft', w: isNow ? 600 : 400, a: 'middle' })
+    t = to
+  }
+  // The way so far. What the router did not watch is dotted, like what is still ahead.
+  const pts: [number, number][] = [...l.curve.filter(q => q[0] >= start && q[0] < now), [now, l.used]], at = (q: [number, number]) => `${f(X(q[0]))},${f(Y(q[1]))}`
+  const dots = (a: string, b: string) => `<path d="M${a}L${b}" stroke="var(--${p.color})" stroke-width="3.5" stroke-dasharray="0.1 7" stroke-linecap="round" fill="none"/>`
+  const zero = `${f(x0)},${f(y1)}`, isLate = pts[0]![0] - start > (stop - start) * 0.03, isShort = X(now) - X(pts[0]![0]) < 18
+  if (isLate) s += dots(zero, at(isShort ? pts.at(-1)! : pts[0]!))
+  if (!isLate || !isShort) s += `<path d="M${isLate ? '' : `${zero}L`}${pts.map(at).join('L')}" stroke="var(--${p.color})" stroke-width="4" stroke-linejoin="round" stroke-linecap="round" fill="none"/>`
+  if (p.out !== undefined) {
+    const flips = X(p.out) + 80 > x1
+    s += dots(at([now, l.used]), `${f(X(p.out))},${f(y0)}`) + `<circle cx="${f(X(p.out))}" cy="${f(y0)}" r="6" fill="var(--${p.color})"/>` + text(X(p.out) + (flips ? 0 : 13), flips ? y0 - 12 : y0 + 19, 'Runs out', { s: 14, w: 600, ...(flips ? { a: 'end' } : {}) })
+  }
+  const isRight = X(now) + 60 > x1
+  s += `<circle cx="${f(X(now))}" cy="${f(Y(l.used))}" r="7.5" fill="var(--${p.color})"/><circle cx="${f(X(now))}" cy="${f(Y(l.used))}" r="3" fill="var(--ink)"/>` + text(X(now) + (isRight ? -15 : 15), Y(l.used) + (l.used > 86 ? 24 : 5), 'Now', { s: 14, w: 600, ...(isRight ? { a: 'end' } : {}) })
+  const c = caption(isLate && p.out !== undefined ? 'Dots are estimates: before the router took its first reading, and ahead at this pace.' : isLate ? 'Dots are an estimate from before the router took its first reading.' : p.out !== undefined ? 'Dots are an estimate, if this pace holds.' : '', top + H + 22, w)
+  const r = rows(list, c.end + 24, w)
+  return pageOf(d, w, s + c.svg + r.svg, r.end, `${l.name}: ${p.says}`, why)
+}
+
+function chatPage(d: Data, w: number): Drawn {
+  const c = chatOf(d), list = d.chat
+  if (c.size <= 0) { const hd = head('This chat is just starting', 'Its size shows here after the first reply.', w); return pageOf(d, w, hd.svg, hd.end + 8, 'This chat is just starting') }
+  const steps = list.length ? list.reduce((a, m) => a + m.calls, 0) / list.length : 0, says = c.isLong ? 'This chat is long' : 'This chat is a good size'
+  const why = `Claude re-reads the whole chat each time it acts${steps >= 1.5 ? `, about ${Math.round(steps)} times a message here` : ''}. ${offersOf(d) ? `Compacting now would cut that by ${share(saving(d))} over your next ${AHEAD} messages.` : `The longer it is, the ${d.limits.length ? 'faster your limit goes' : 'more each message costs'}.`}`
+  const hd = head(says, why, w), top = hd.end + 28, b = storage(c, PAD, top + 82, w - 2 * PAD, 24)
+  let s = hd.svg + panel(top, w, b.end + 22 - top) + figure(PAD, top + 42, k(c.size), `of ${k(c.window)} tokens`, 24) + b.svg, y = b.end + 60
+  if (list.length > 2) {
+    s += label('Message by message', y)
+    const t0 = y + 14, H = 232, bw = w - 2 * PAD - 44, base = t0 + H - 34, tall = H - 96, shown = list.slice(-Math.floor(bw / 6)), step = Math.min(30, bw / shown.length), gap = step > 9 ? 3 : 1.5, max = Math.max(...shown.map(m => m.ctx), 100_000)
+    const Y = (n: number) => base - (n / max) * tall, longOf = (t: ModelTier) => longFrom(t, d.longAt > 0 ? d.longAt : undefined), grid = max > 600_000 ? 300_000 : max > 250_000 ? 100_000 : 50_000
+    s += panel(t0, w, H)
+    for (let n = grid; n <= max * 1.02; n += grid) s += `<path d="M${PAD},${f(Y(n))}H${f(PAD + bw)}" stroke="var(--line)"/>` + text(w - PAD, Y(n) + 4, k(n), { s: 13, c: 'soft', a: 'end' })
+    s += '<g class="sky">' + shown.map((m, i) => {
+      const x = PAD + i * step, h = Math.max(3, base - Y(m.ctx)), long = longOf(m.tier), isLong = m.ctx >= long, r = Math.min(3, step / 4), cls = ' class="m"'
+      return `<g class="b"><rect x="${f(x)}" y="${f(t0)}" width="${f(step)}" height="${f(H - 34)}" fill="transparent"/>${isLong ? capped(x + gap / 2, base - h, step - gap, Y(long) - base + h, r, 'warn') + rect(x + gap / 2, Y(long) + 1, step - gap, base - Y(long) - 1, 'ink', 0, cls) : rect(x + gap / 2, base - h, step - gap, h, 'ink', r, cls)}${text(PAD, t0 + 32, `Message ${list.length - shown.length + i + 1}: ${k(m.ctx)} tokens on ${NAME[m.tier]}`, { s: 14, w: 600 })}</g>`
+    }).join('') + text(PAD, t0 + 32, 'How big the chat was at each message', { s: 14, c: 'soft', cls: 'd' }) + '</g>'
+    // Each compaction has its mark; one too close to the next goes without its name.
+    let free = Infinity
+    for (let i = shown.length - 1; i > 0; i--) {
+      if (shown[i]!.after === undefined) continue
+      const x = PAD + i * step + step / 2
+      s += `<path d="M${f(x)},${f(base + 4)}l3.5,5h-7Z" fill="var(--fill)"/>`
+      if (free - x > 80) { s += text(Math.max(PAD + 34, Math.min(x, w - PAD - 34)), base + 22, 'Compacted', { s: 13, c: 'soft', a: 'middle' }); free = x }
+    }
+    y = t0 + H + 38
+  }
+  s += label('What fills it', y)
+  const r = rows([{ name: 'Conversation', value: k(c.size - c.base), note: 'What you and Claude wrote, and the files it read' }, ...c.setup.map((i, n) => ({ name: i.name, value: k(i.tokens), ...(n === 0 ? { note: 'Setup, loaded before you type' } : {}) }))], y + 14, w)
+  const idle = (d.setup?.unused ?? []).slice(0, 3), note = caption(idle.length ? `Not used in weeks: ${idle.map(u => `${u.name} (${k(u.tokens)})`).join(', ')}. Turn off what you don't need.` : '', r.end + 22, w)
+  return pageOf(d, w, s + r.svg + note.svg, idle.length ? note.end + 8 : r.end, says, why)
+}
+
+function modelsPage(d: Data, w: number): Drawn {
+  const q = held(d), known = d.models.filter(m => m.replies >= FEW_REPLIES).sort((a, b) => b.replies - a.replies)
+  const says = !hasRoutes(d) ? 'Models show here after about ten messages' : q.n > 0 ? `${messages(q.n)} looked right for a cheaper model` : q.weak > 0 ? `${messages(q.weak)} looked too hard for the model that ran` : 'Every message ran on the model the router picked'
+  const you = q.n - q.size, saves = 'switching in the middle of a long chat saves too little. In a new chat the router can use the cheaper model from the start.'
+  const why = !hasRoutes(d) ? '' : q.n > 0 ? (q.size === 0 ? 'You chose the bigger model for these.' : you === 0 ? `They stayed ${q.on} because ${saves}` : `You chose the bigger model for ${you}. The other ${q.size} stayed ${q.on} because ${saves}`) : q.weak > 0 ? 'You chose the model for these.' : 'None were held back by the size of a chat.'
+  const hd = head(says, why, w)
+  let s = hd.svg, y = hd.end + 44, end = hd.end + 8
+  const add = (name: string, of: { t: ModelTier; n: number }[]) => { if (of.length === 0) return; const r = rows(of.map(i => ({ name: NAME[i.t], value: messages(i.n), c: i.t, part: i.n / q.total })), y + 14, w); s += label(name, y) + r.svg; end = r.end; y = r.end + 38 }
+  if (hasRoutes(d)) {
+    add('Looked right for', [...q.by].reverse())
+    add('Needed a stronger model', [...q.weakBy].reverse())
+    add('Ran on the model the router picked', [...q.stay].sort((a, b) => b.n - a.n))
+    const c = caption(`${q.total} messages${d.since === undefined ? '' : ` since ${short(d.since)}`}. The router judges each one before it runs, so this is its best guess.`, end + 22, w)
+    s += c.svg; end = c.end + 8; y = c.end + 38
+  }
+  if (known.length > 0) {
+    const r = rows(known.map(m => ({ name: NAME[m.tier], value: `${pct(m.pushed, m.replies)}%`, c: m.tier })), y + 14, w)
+    const c = caption(`Out of ${known.map(m => m.replies.toLocaleString('en-US')).join(' and ')} replies, as read from your next message. That reading can be wrong.`, r.end + 22, w)
+    s += label('Replies you pushed back on', y) + r.svg + c.svg; end = c.end + 8
+  }
+  return pageOf(d, w, s, end, says, why)
+}
+
+/** What the usage pages open with; the app's Week and Month buttons go under it. */
+export function drawUsageHead(board: Board, o: Options): Drawn {
+  const d = dataOf(board, o), t = today(d), q = lastDays(d, 1)[0]!
+  const says = t.known < FEW_DAYS ? 'Your first days with the router' : t.times >= 1.15 ? `Today is already ${f(t.times)} times a usual day` : t.times > 0.85 ? 'Today is a usual day' : 'Today is a light day so far'
+  const why = q.usd > 0 ? `${pct(q.reread, q.usd)}% of today went on Claude re-reading its chats, ${pct(q.reply, q.usd)}% on writing its replies.` : ''
+  const hd = head(says, why, o.width)
+  return pageOf(d, o.width, hd.svg, hd.end + 8, says, why)
+}
+
+function usagePage(d: Data, w: number, of: 'week' | 'month'): Drawn {
+  const all = lastDays(d, of === 'week' ? 7 : 30), from = Math.max(0, of === 'week' ? 0 : Math.min(23, all.findIndex(q => q.usd > 0))), list = all.slice(from), n = list.length, isWeek = n <= 7
+  const t = today(d), sum = (key: 'usd' | 'reread' | 'fresh' | 'reply') => list.reduce((a, q) => a + q[key], 0), total = sum('usd'), hasUsual = t.known >= FEW_DAYS
+  const H = 286, bw = w - 2 * PAD, base = H - 40, tall = H - 122, max = Math.max(...list.map(q => q.usd), hasUsual ? t.usual : 0, 0.01), step = bw / n, gap = isWeek ? 10 : step > 9 ? 4 : 2
+  const Y = (v: number) => base - (v / max) * tall, says = isWeek ? 'Last 7 days' : `Last ${n} days`
+  let names = '', bars = ''
+  list.forEach((q, i) => {
+    const x = PAD + i * step, h = Math.max(3, base - Y(q.usd)), isNow = i === n - 1
+    bars += `<g class="b"><rect x="${f(x)}" y="0" width="${f(step)}" height="${H - 34}" fill="transparent"/>${rect(x + gap / 2, base - h, step - gap, h, isNow ? 'ink' : 'fill', isWeek ? 6 : Math.min(3, step / 4), ' class="m"')}${text(PAD, 34, isNow ? 'Today' : short(q.at), { s: 14, c: 'soft', w: 600 })}${text(PAD, 62, usd(q.usd), { s: 26, w: 600 })}</g>`
+    if (isWeek || i % 7 === (n - 1) % 7) names += text(isWeek ? x + step / 2 : Math.max(PAD + 17, Math.min(x + step / 2, w - PAD - 19)), base + 22, new Date(q.at).toLocaleDateString('en-US', isWeek ? { weekday: 'short' } : { day: 'numeric', month: 'short' }), { s: 13, c: isNow ? 'ink' : 'soft', w: isNow ? 600 : 400, a: 'middle' })
+  })
+  bars = `<g class="sky">${bars}<g class="d">${text(PAD, 34, says, { s: 14, c: 'soft', w: 600 })}${text(PAD, 62, usd(total), { s: 26, w: 600 })}</g></g>`
+  let s = panel(0, w, H) + names
+  // The line lets the pointer through to the days under it.
+  if (hasUsual) { const path = `M${f(PAD)},${f(Y(t.usual))}H${f(PAD + bw)}`; s += `${cut('usual', path, 4)}<g mask="url(#usual)">${bars}</g><path d="${path}" stroke="var(--soft)" stroke-width="1.5" stroke-dasharray="4 4" pointer-events="none"/>` + text(w - PAD, 34, `Usual day ${usd(t.usual)}`, { s: 14, c: 'soft', a: 'end' }) }
+  else s += bars
+  const c = caption(`What this would cost at API prices, helper agents included.${d.limits.length > 0 ? ' Your plan does not bill you this.' : ''}`, H + 22, w)
+  if (total <= 0) return pageOf(d, w, s + c.svg, c.end + 8, says)
+  const parts = [['Re-reading chats', sum('reread')], ['New files and results', sum('fresh')], ["Claude's replies", sum('reply')]] as const, y = c.end + 38
+  const r = rows(parts.map(([name, v]) => ({ name, value: `${pct(v, total)}%`, part: v / total })), y + 14, w)
+  return pageOf(d, w, s + c.svg + label('Where it goes', y) + r.svg, r.end, `${says}: ${usd(total)} at API prices`, parts.map(([name, v]) => `${name} ${pct(v, total)}%.`).join(' '))
+}
+
+export function drawDetail(board: Board, page: Detail, o: Options): Drawn {
+  const d = dataOf(board, o), w = o.width
+  return page === 'limit' ? limitPage(d, w) : page === 'chat' ? chatPage(d, w) : page === 'models' ? modelsPage(d, w) : usagePage(d, w, page)
+}
+/** Whether the pages offer to compact the open chat. */
+export const offers = (board: Board, longAt: number): boolean => offersOf(dataOf(board, { width: 700, longAt }))
