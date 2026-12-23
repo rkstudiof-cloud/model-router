@@ -4,8 +4,8 @@ import type { ElementTable, RenderNode } from 'claude-code'
 import type { Board, DashboardView, PosterPrefs } from '../types'
 import { drawDetail, drawHome, drawUsageHead, findings, offers } from './page'
 import type { Detail, Drawn } from './page'
-import { MOODS, headlines, isMood, posterSvg } from './poster'
-import type { Results } from './poster'
+import { MOODS, callsOf, choices, highlights, personaOf, posterSvg, short } from './poster'
+import type { Mood } from './poster'
 
 export const PANE = 'model-router'
 
@@ -31,11 +31,6 @@ export type View = {
   suggests: boolean
 }
 
-export const resultsOf = (b: Board): Results => {
-  const { checksPassed = 0, checksFailed = 0 } = b.total
-  return { ...b.total, checks: { passed: checksPassed, failed: checksFailed } }
-}
-
 /** The page is read, not filled: past this many pixels it stays as wide and moves to the middle. */
 const WIDEST = 860
 /** The app's line height and the height of its buttons, in pixels: what a place on a drawing is counted in. */
@@ -51,8 +46,8 @@ export function drawDashboard(els: ElementTable, v: View, act: Act) {
   const Svg = v.surface !== 'terminal' && 'Svg' in els ? els.Svg : undefined
   const { board: b } = v
   if (b === null) return <Text dimColor>Reading your numbers.</Text>
-  const r = resultsOf(b)
-  const hasCard = v.canShare && Object.values(r.steps).some(n => (n ?? 0) > 0)
+  const r = b.total
+  const hasCard = v.canShare && callsOf(r) > 0
   const cells = Math.max(1, Math.min(v.columns, Math.ceil(WIDEST / v.cell)))
   const width = Math.max(300, Math.floor(cells * v.cell))
   const page = (...children: RenderNode[]) => (
@@ -66,30 +61,54 @@ export function drawDashboard(els: ElementTable, v: View, act: Act) {
   const compact = <Button key="compact" variant="primary" label="Compact" onPress={act.compact} />
 
   if (v.view === 'poster' && v.surface !== 'widget') {
-    const { Select, Input } = els
-    const all = headlines(r, b.at)
-    const lead = all.find(h => h.id === v.prefs.headline) ?? all[0]!
-    const cardW = Math.max(240, Math.min(440, Math.floor((v.columns * v.cell) / 4) * 4))
-    return (
-      <Box flexDirection="column" gap={1}>
-        <Text bold>Your card</Text>
-        <Text dimColor>Totals only. No messages, files or project names are ever on it.</Text>
-        {Svg ? (
-          <Svg source={posterSvg(r, b.at, { ...v.prefs, headline: lead.id })} width={cardW} height={cardW * 1.25} alt={`${lead.figure} ${lead.says}`} />
-        ) : (
-          <Text>
-            {lead.figure} {lead.says}
-          </Text>
-        )}
-        <Select key="lead" label="Lead with" value={lead.id} options={all.map(h => ({ value: h.id, label: h.label }))} onSelect={(x: string) => act.prefs({ headline: x as PosterPrefs['headline'] })} />
-        <Select key="theme" label="Color" value={v.prefs.theme} options={Object.entries(MOODS).map(([value, t]) => ({ value, label: t.label }))} onSelect={(x: string) => isMood(x) && act.prefs({ theme: x })} />
-        <Input key="name" label="Name on the card" placeholder="Leave empty for none" value={v.prefs.name} submitLabel="Use this name" onSubmit={(x: string) => act.prefs({ name: x.trim().slice(0, 40) })} />
-        <Box flexDirection="row" gap={1}>
-          <Button key="share" variant="primary" label="Open to download or share" onPress={act.share} />
-          {back}
+    const { Input } = els
+    const all = highlights(r)
+    const extra = all.find(h => h.id === v.prefs.highlight) ?? all[0]!
+    const inWords = [`${short(callsOf(r))} Claude Code calls`, personaOf(r.steps).name, `${extra.figure} ${extra.says}`.trim()].filter(Boolean).join('. ')
+    // Beside its settings where there is room for both.
+    const isWide = Svg !== undefined && width >= 640
+    const cardW = isWide ? 380 : Math.max(240, Math.min(440, Math.floor(width / 4) * 4))
+    /** One of a few, as buttons side by side: the picked one looks pressed. */
+    const pick = (name: string, options: readonly { key: string; label: string; isOn: boolean; set: () => unknown }[]) => (
+      <Box flexDirection="column">
+        <Text dimColor>{name}</Text>
+        <Box flexDirection="row" flexWrap="wrap" gap={1}>
+          {options.map(x => (
+            <Button key={x.key} label={x.label} {...(x.isOn ? {} : { plain: true as const })} onPress={x.set} />
+          ))}
         </Box>
       </Box>
     )
+    // The picture itself has square corners, as LinkedIn wants it; only this view of it is round.
+    const card = Svg ? (
+      <Svg source={posterSvg(r, b.at, { ...v.prefs, highlight: extra.id }).replace('<rect width', '<rect rx="44" width')} width={cardW} height={cardW * 1.25} alt={inWords} />
+    ) : (
+      <Text>{inWords}</Text>
+    )
+    const settings = [
+      ...(all.length > 1 ? [pick('Also say', choices(all).map(h => ({ key: `say-${h.id}`, label: h.label, isOn: h.id === extra.id, set: () => act.prefs({ highlight: h.id }) })))] : []),
+      pick('Color', (Object.keys(MOODS) as Mood[]).map(m => ({ key: `color-${m}`, label: MOODS[m].label, isOn: m === v.prefs.theme, set: () => act.prefs({ theme: m }) }))),
+      <Input key="name" label="Name on the card" placeholder="How I use Claude Code" value={v.prefs.name} submitLabel="Use this name" onSubmit={(x: string) => act.prefs({ name: x.trim().slice(0, 40) })} />,
+      <Button key="share" variant="primary" label="Open to download or share" onPress={act.share} />,
+      <Text dimColor>Totals only. No messages, files or project names are ever on it.</Text>,
+    ]
+    const title = (
+      <Text size="title" weight="bold">
+        Your card
+      </Text>
+    )
+    return isWide
+      ? page(
+          <Box flexDirection="row">{back}</Box>,
+          <Box flexDirection="row" gap={3} alignItems="flex-start">
+            {card}
+            <Box flexDirection="column" gap={1.5} flexShrink={1}>
+              {title}
+              {settings}
+            </Box>
+          </Box>,
+        )
+      : page(<Box flexDirection="row">{back}</Box>, title, card, ...settings)
   }
 
   const o = { width, longAt: v.longAt }

@@ -80,7 +80,7 @@ export type Route = { needed: ModelTier; ran: ModelTier; n: number; why?: 'size'
 /** A plan limit as the dashboard draws it: its window where it has one, and the readings taken so far. */
 export type BoardLimit = { name: string; used: number; start?: number; end?: number; runsOutAt?: number; curve: [at: number, used: number][] }
 
-export type PosterPrefs = { theme: 'yellow' | 'blue' | 'black'; headline?: 'saved' | 'spared' | 'calls'; name: string }
+export type PosterPrefs = { theme: 'black' | 'white' | 'blue'; highlight?: 'saved' | 'spared' | 'none'; name: string }
 
 /** The pages of the dashboard: the summary, what is behind each part of it, and the share card. */
 export type DashboardView = 'home' | 'limit' | 'chat' | 'models' | 'week' | 'month' | 'poster'

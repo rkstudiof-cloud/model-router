@@ -5,7 +5,7 @@ import type { TurnStepInput } from 'claude-code'
 import type { Feedback, ModelTier } from '../types'
 import { applyProof, checkResult, compareCheaper, trialOf } from '../hooks/evidence'
 import { limitNotice, longChatLimit, readLimits } from '../hooks/limits'
-import { callsByDay, headlines, personaOf, posterPage, posterSvg, short } from '../hooks/poster'
+import { highlights, percents, personaOf, postText, posterPage, posterSvg, short } from '../hooks/poster'
 import { EMPTY_STATS, addLifetimeStats, asIfStayed, decide, guardSwitch, heuristic, parseSeparate, parseTask } from '../hooks/route'
 import { readSetup, usedName } from '../hooks/setup'
 import { HARD_TASK, command, finish, step, submit, turn, world } from './world'
@@ -316,29 +316,61 @@ describe('what loads into every chat', () => {
 const TOTALS = { ...EMPTY_STATS, steps: { haiku: 40, sonnet: 160, opus: 500, fable: 0, other: 0 }, turns: 120, estUsd: 80, baselineUsd: 84, chatSavedUsd: 31, sparedTokens: 9_400_000, compactions: 3, since: NOW - 20 * DAY }
 
 describe('the poster', () => {
-  test('leads with money only when money was saved, and always has something true to say', () => {
-    expect(headlines(TOTALS, NOW).map(h => [h.id, h.figure])).toEqual([['saved', '$35'], ['spared', '9.4M'], ['calls', '700']])
-    expect(headlines({ ...TOTALS, chatSavedUsd: -10, sparedTokens: 0 }, NOW).map(h => h.id)).toEqual(['calls'])
+  test('adds money only when it is worth saying, and never claims more than an estimate', () => {
+    const ids = (o: object) => highlights({ ...TOTALS, ...o }).map(h => h.id)
+    expect(ids({})).toEqual(['saved', 'spared', 'none'])
+    // $9 is there to choose, and not what a card opens with.
+    expect(ids({ chatSavedUsd: 5 })).toEqual(['spared', 'none', 'saved'])
+    expect(ids({ chatSavedUsd: 5, sparedTokens: 0 })).toEqual(['none', 'saved'])
+    expect(ids({ chatSavedUsd: -10, sparedTokens: 0 })).toEqual(['none'])
+    const card = posterSvg(TOTALS, NOW, { theme: 'black' })
+    expect(card).toMatch(/about \$35<\/tspan> of usage saved, at API prices/)
+    expect(posterSvg(TOTALS, NOW, { theme: 'black', highlight: 'spared' })).toMatch(/about 9\.4M<\/tspan> tokens of re-reading skipped/)
+    expect(posterSvg(TOTALS, NOW, { theme: 'black', highlight: 'none' })).not.toMatch(/about/)
+    expect(postText(TOTALS, NOW, 'saved')).toMatch(/^700 Claude Code calls in 21 days\. Apparently I'm a Strategist: .* I saved about \$35 of usage, at API prices\./)
   })
-  test('gives every model that was used a block, and keeps the figure on the card', () => {
-    const svg = posterSvg({ ...TOTALS, steps: { haiku: 1, sonnet: 1, opus: 99_998, fable: 0, other: 0 } }, NOW, { theme: 'black' })
-    const blocks = [...svg.matchAll(/<rect x="([\d.]+)" y="640" width="([\d.]+)"/g)].map(m => [Number(m[1]), Number(m[2])] as const)
-    expect(blocks.length).toBe(3)
-    expect(Math.min(...blocks.map(b => b[1])) > 9).toBe(true)
-    expect(Math.round(blocks[2]![0] + blocks[2]![1])).toBe(1004)
-    for (const saved of [1.2, 35, 84_000]) {
-      const size = Number(/letter-spacing="[^"]*" fill="#111111">/.test(posterSvg({ ...TOTALS, chatSavedUsd: saved }, NOW, { theme: 'yellow' })) && /font-size="([\d.]+)" font-weight="700" letter/.exec(posterSvg({ ...TOTALS, chatSavedUsd: saved }, NOW, { theme: 'yellow' }))?.[1])
-      expect(size > 150 && size <= 380).toBe(true)
+  test('says what the ring counts, inside it, and what model-router is, under it', () => {
+    const card = posterSvg(TOTALS, NOW, { theme: 'white' })
+    expect(card).toMatch(/>700<[^]*>Claude Code calls<[^]*>in 21 days</)
+    expect(card).toMatch(/>How I use Claude Code</)
+    expect(card).toMatch(/model-router, a free dashboard for Claude Code/)
+    expect(posterSvg(TOTALS, NOW, { theme: 'white', name: 'Asha Rao' })).not.toMatch(/How I use/)
+  })
+  test('shares add up to 100, and a trace is said as one', () => {
+    expect(percents([260, 2100, 3300, 1400])).toEqual(['3%', '30%', '47%', '20%'])
+    expect(percents([4169, 65, 3])).toEqual(['98%', '2%', '<1%'])
+    expect(percents([99_999, 1])).toEqual(['>99%', '<1%'])
+    expect(percents([5])).toEqual(['100%'])
+    expect(percents([1, 1, 1])).toEqual(['34%', '33%', '33%'])
+  })
+  test('draws each model as long as its share, a trace as a dot', () => {
+    const draw = (steps: Partial<typeof TOTALS.steps>) => posterSvg({ ...TOTALS, steps: { haiku: 0, sonnet: 0, opus: 0, fable: 0, other: 0, ...steps } }, NOW, { theme: 'black' })
+    const R = 286, S = 78, len = 2 * Math.PI * R, gap = 14
+    for (const steps of [{ haiku: 1, sonnet: 1, opus: 99_998 }, { haiku: 20, sonnet: 47, opus: 30, fable: 3 }, { haiku: 3, sonnet: 65, opus: 4169 }]) {
+      const svg = draw(steps), bands = [...svg.matchAll(/stroke-dasharray="([\d.]+) /g)].map(m => Number(m[1]) + S), dots = [...svg.matchAll(/ r="([\d.]+)" fill="#/g)].map(m => Number(m[1]) * 2), n = Object.keys(steps).length
+      expect(bands.length + dots.length).toBe(n)
+      expect(Math.abs([...bands, ...dots].reduce((a, x) => a + x, 0) + n * gap - len) < 2).toBe(true)
+      const most = Math.max(...Object.values(steps)) / Object.values(steps).reduce((a, x) => a + x, 0)
+      expect(Math.abs(Math.max(...bands) / (len - n * gap) - most) < 0.03).toBe(true)
+      expect(Math.min(...bands, ...dots) >= 22).toBe(true)
     }
+    // One model alone is a whole ring, and nothing yet an empty one.
+    expect(draw({ opus: 5 })).not.toMatch(/stroke-dasharray/)
+    expect(draw({})).not.toMatch(/NaN|Infinity|undefined/)
+  })
+  test('shrinks a long name and a long figure to fit', () => {
+    const size = (name: string) => Number(/id="NAME"[^>]*font-size="([\d.]+)"/.exec(posterSvg(TOTALS, NOW, { theme: 'black', name }))?.[1])
+    expect(size('Asha Rao')).toBe(50)
+    expect(size('W'.repeat(40)) * 40 * 0.92 <= 921).toBe(true)
+    expect(size('\u5c71'.repeat(40)) * 40 <= 921).toBe(true)
+    const card = posterSvg({ ...TOTALS, steps: { ...TOTALS.steps, opus: 8_888_888_888 } }, NOW, { theme: 'black' })
+    expect(card).toMatch(/>8\.9B</)
   })
   test('names the kind of router you are from how your calls split', () => {
     const of = (haiku: number, sonnet: number, opus: number, fable = 0) => personaOf({ haiku, sonnet, opus, fable }).name
+    expect(personaOf({ haiku: 0, sonnet: 2, opus: 98 }).because).toBe('98% of my calls went to Opus')
+    expect(of(0, 1, 3)).toBe('Fresh Start')
     expect([of(1, 9, 90), of(5, 25, 70), of(20, 45, 35), of(50, 30, 20), of(5, 80, 15), of(0, 10, 70, 20)]).toEqual(['Deep Diver', 'Strategist', 'Conductor', 'Speedrunner', 'Steady Hand', 'Moonshot'])
-  })
-  test('shows quiet days as quiet, from the first day counted', () => {
-    const day = (calls: number) => ({ usd: 1, calls, saved: 0 })
-    expect(callsByDay({ '2026-12-20': day(5), '2026-12-23': day(9) }, NOW)).toEqual([5, 0, 0, 9])
-    expect(callsByDay(undefined, NOW)).toEqual([])
   })
   test('draws a name as text, never as markup', () => {
     const svg = posterSvg(TOTALS, NOW, { theme: 'blue', name: '<script>alert(1)</script>"&' })
@@ -348,11 +380,6 @@ describe('the poster', () => {
     const page = posterPage(TOTALS, NOW, { theme: 'blue', name: '"><img src=x onerror=alert(1)>' })
     expect(page).not.toMatch(/<img/)
     expect((page.match(/<script>/g) ?? []).length).toBe(1)
-  })
-  test('leaves the test runs out until there are enough to mean something', () => {
-    const svg = (passed: number, failed: number) => posterSvg({ ...TOTALS, checks: { passed, failed } }, NOW, { theme: 'black' })
-    expect(svg(2, 4)).not.toMatch(/test runs passed/)
-    expect(svg(18, 2)).toMatch(/90%[^]*test runs passed/)
   })
   test('writes numbers a person can read', () => {
     expect([7, 1284, 48_213, 999_600, 48_200_000, 2.5e9].map(short)).toEqual(['7', '1,284', '48K', '1M', '48.2M', '2.5B'])
@@ -435,8 +462,9 @@ test('the poster is chosen, named, written to disk and opened, with nothing priv
   expect((await command($, 'poster')).text).toMatch(/Your card/)
   const ui = await pane($, 'desktop')
   await ui.input({ key: 'name', text: 'Asha Rao' })
-  await ui.select({ key: 'theme', value: 'blue' })
-  expect(w.disk?.['poster-1']).toEqual({ theme: 'blue', name: 'Asha Rao' })
+  await ui.press({ key: 'color-blue' })
+  await ui.press({ key: 'say-spared' })
+  expect(w.disk?.['poster-1']).toEqual({ theme: 'blue', highlight: 'spared', name: 'Asha Rao' })
   await ui.press({ key: 'share' })
   const page = w.files?.['/home/me/.claude/model-router-poster.html'] ?? ''
   expect(page).toMatch(/Asha Rao/)

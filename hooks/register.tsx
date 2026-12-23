@@ -81,7 +81,7 @@ import {
   tierOf,
 } from './route'
 import type { CacheTtl } from './route'
-import { PANE, drawDashboard, resultsOf } from './dashboard'
+import { PANE, drawDashboard } from './dashboard'
 import { applyProof, checkResult, recordOf, trialOf } from './evidence'
 import { addReadings, drawnLimits, freshest, limitNotice, longChatLimit, readLimits, worst } from './limits'
 import type { Readings } from './limits'
@@ -129,7 +129,7 @@ const lastCheck = atom({ plugin: 'model-router', key: 'lastCheck' } as const, nu
 // The dashboard: what it draws, and which of its pages is open (null: closed).
 const board = atom({ plugin: 'model-router', key: 'board' } as const, null, { shape: 'board-3' })
 const view = atom({ plugin: 'model-router', key: 'view' } as const, null as DashboardView | null)
-const poster = atom({ plugin: 'model-router', key: 'poster' } as const, { theme: 'yellow', name: '' } as PosterPrefs, { shape: 'poster-2' })
+const poster = atom({ plugin: 'model-router', key: 'poster' } as const, { theme: 'black', name: '' } as PosterPrefs, { shape: 'poster-3' })
 
 // -3: totals under -2 took credit for helper agents Claude ran on cheaper models by itself.
 const LIFETIME = 'lifetime-stats-3'
@@ -436,7 +436,7 @@ async function refreshBoard($: EngineInterface): Promise<void> {
   const list = ((await $.store.get(FEEDBACK)) as Feedback[] | undefined) ?? []
   const used = (await $.store.get(USED)) as Used | undefined
   const kept = (await $.store.get(POSTER)) as PosterPrefs | undefined
-  if (kept) await update($, poster, () => ({ ...kept, theme: isMood(kept.theme) ? kept.theme : 'yellow' }))
+  if (kept) await update($, poster, () => ({ ...kept, theme: isMood(kept.theme) ? kept.theme : 'black' }))
   const b = usage.context.breakdown
   const models = TIERS.map(tier => {
     const mine = list.filter(f => f.tier === tier && !startsInjected(f.snippet))
@@ -493,7 +493,7 @@ async function sharePosterPage($: EngineInterface): Promise<string> {
   const home = (windows ? await $.env.get('USERPROFILE') : await $.env.get('HOME')) ?? '.'
   const folder = (await $.env.get('CLAUDE_CONFIG_DIR')) ?? `${home}/.claude`
   const path = `${folder}/model-router-poster.html`
-  await $.fs.write(path, posterPage(resultsOf(b), b.at, await read($, poster)))
+  await $.fs.write(path, posterPage(b.total, b.at, await read($, poster)))
   const openers = windows ? [['cmd', '/c', 'start', '', path.replace(/\//g, '\\')]] : [['open', path], ['xdg-open', path]]
   for (const argv of openers) {
     try {
