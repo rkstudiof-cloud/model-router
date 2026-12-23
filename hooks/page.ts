@@ -297,7 +297,7 @@ function skyline(d: Data, x: number, y: number, w: number): Part {
   const step = Math.max(5.5, Math.min(w >= 700 ? 24 : 16, pw / (all.length + ahead + (ahead ? 1 : 0))))
   const shown = all.slice(-Math.floor(pw / step - ahead - (ahead ? 1 : 0) + 0.001))
   const H = w >= 700 ? 200 : 150, top = y + head.h + 46, base = top + H
-  const max = Math.max(...shown.map(m => m.ctx), ...go(last.ctx), 100_000) * 1.02
+  const max = Math.max(...shown.map(m => m.ctx), ...(ahead ? go(last.ctx) : []), 100_000) * 1.02
   const Yh = (n: number) => (n / max) * H
   let out = head.svg
   const tick = max > 600_000 ? 300_000 : max > 250_000 ? 100_000 : 50_000

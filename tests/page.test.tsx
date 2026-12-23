@@ -142,6 +142,12 @@ describe('the dashboard', () => {
     expect(drawPage(long, { width: 1120, longAt: 300_000 }).isLong).toBe(true)
     expect(drawPage(board({ chat: chat(5) }), { width: 1120, longAt: 300_000 }).isLong).toBe(false)
   })
+  test('leaves no room for a forecast it does not draw', () => {
+    const short = board({ chat: chat(6, 'opus', 100_000, 53_000).map(m => ({ ...m, calls: 1 })) })
+    const p = drawPage(short, { width: 1120, longAt: 300_000 })
+    expect(p.isLong).toBe(true)
+    expect(p.rest).not.toMatch(/Compacted first|>600k<|>900k</)
+  })
   test('counts a Haiku chat as long from 100k, where its price goes up', () => {
     expect(said(board({ chat: chat(5, 'haiku', 120_000, 1000) }))).toMatch(/carrying 124k tokens/)
     expect(said(board({ chat: chat(5, 'sonnet', 120_000, 1000) }))).toMatch(/good size at 124k tokens/)
