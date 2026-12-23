@@ -1,4 +1,4 @@
-export type ModelTier = 'haiku' | 'sonnet' | 'opus'
+export type ModelTier = 'haiku' | 'sonnet' | 'opus' | 'fable'
 export type Effort = 'low' | 'medium' | 'high'
 export type Delegation = 'inline' | 'scout' | 'parallel' | 'plan-first' | 'split-session'
 export type RouterMode = 'auto' | 'off' | 'paused-manual'
@@ -9,6 +9,7 @@ export type DecisionSource =
   | 'follow-up'
   | 'forced'
   | 'escalation'
+  | 'trial'
   | 'default'
 
 export type Decision = {
@@ -17,10 +18,14 @@ export type Decision = {
   delegate: Delegation
   reason: string
   source: DecisionSource
+  /** The kind of task, where `reason` says something else (a trial). */
+  kind?: string
   /** Set when the cache guard kept the previous model instead of switching. */
   held?: string
   /** Set when the person turned down the suggested switch: `tier` is the model kept, its effort untouched. */
   declined?: boolean
+  /** The model the router would have picked, where another ran: the chat was too big to switch, or you chose. */
+  wanted?: { tier: ModelTier; why: 'size' | 'you' }
 }
 
 export type Forced = { tier: ModelTier; effort: Effort }
@@ -28,7 +33,8 @@ export type Forced = { tier: ModelTier; effort: Effort }
 /** The model a running turn is locked to, so a turn never switches mid-way. */
 export type TurnLock = { turnId: string; tier: ModelTier | null; effort: Effort | null }
 
-export type TierTally = { haiku: number; sonnet: number; opus: number; other: number }
+/** `fable` is absent in totals kept before 0.9.0, which counted it under `other`. */
+export type TierTally = { haiku: number; sonnet: number; opus: number; fable?: number; other: number }
 
 export type RouterStats = {
   turns: number
@@ -47,8 +53,47 @@ export type RouterStats = {
   offers?: number
   /** Estimated dollars those compactions saved, less what they cost: below zero until they pay back. */
   chatSavedUsd?: number
+  /** Tokens later calls did not re-read because a chat was compacted. */
+  sparedTokens?: number
+  /** Separate tasks sent to a chat of their own. */
+  freshStarts?: number
+  /** Test, lint and build runs seen in the main chat. */
+  checksPassed?: number
+  checksFailed?: number
   /** When these totals began. */
   since?: number
+}
+
+export type DayTotal = { usd: number; calls: number; saved: number }
+/** All-time totals with the last days one by one, by UTC date. */
+export type Lifetime = RouterStats & { days?: Record<string, DayTotal> }
+
+/** One day at API prices, helper agents included, by local date. `reread`, `fresh` and `reply` add up to `usd`; `long` is the re-reading done in long chats. */
+export type DaySplit = { usd: number; calls: number; reread: number; fresh: number; reply: number; long: number }
+
+/** One message of the open chat: what Claude read at its last call for it, and what it came to. `after`: the first call after a compaction. `id`: its turn, on the latest message only. */
+export type ChatMessage = { id?: string; tier: ModelTier; ctx: number; usd: number; calls: number; after?: number }
+
+/** Messages by the model the router would pick and the one that ran. */
+export type Route = { needed: ModelTier; ran: ModelTier; n: number; why?: 'size' | 'you' }
+
+/** A plan limit as the dashboard draws it: its window where it has one, and the readings taken so far. */
+export type BoardLimit = { name: string; used: number; start?: number; end?: number; runsOutAt?: number; curve: [at: number, used: number][] }
+
+export type PosterPrefs = { theme: 'yellow' | 'blue' | 'black'; headline?: 'saved' | 'spared' | 'calls'; name: string }
+
+/** Everything the dashboard draws, read once and kept until it is refreshed. */
+export type Board = {
+  at: number
+  total: Lifetime
+  limits: BoardLimit[]
+  days: Record<string, DaySplit>
+  routes: Route[]
+  chat: readonly ChatMessage[]
+  /** What a chat holds right after a compaction, as measured here. */
+  after?: number
+  models: { tier: ModelTier; judged: number; corrected: number; passed: number; failed: number }[]
+  setup: { base: number; items: { name: string; tokens: number; note?: string }[]; unused: { name: string; tokens: number; days: number }[] } | null
 }
 
 /** A chat the router compacted: its size before, then the tokens dropped once the next call shows them. */
@@ -71,6 +116,8 @@ export type Signal =
   | 'interrupted'
   | 'switch-accepted'
   | 'switch-declined'
+  | 'checks-passed'
+  | 'checks-failed'
 
 export type Feedback = {
   at: number
@@ -87,7 +134,7 @@ export type Feedback = {
   /** True when the judged turn ran on a different model than the one you selected. */
   routed?: boolean
   /** Who read the signal: Haiku, the fallback rules, or your own action. */
-  by: 'haiku' | 'rules' | 'you'
+  by: 'haiku' | 'rules' | 'you' | 'checks'
   snippet: string
 }
 
@@ -111,6 +158,7 @@ export type LogEntry = {
   delegate: Delegation
   source: DecisionSource
   reason: string
+  wanted?: { tier: ModelTier; why: 'size' | 'you' }
 }
 
 declare module 'claude-code' {
@@ -130,9 +178,18 @@ declare module 'claude-code' {
       alwaysSwitch: boolean
       context: number
       longChatTold: number
+      messages: Shaped<readonly ChatMessage[]>
+      justCompacted: boolean
       compactPlan: CompactPlan
       compacted: Compacted | null
       answering: string | null
+      freshNo: number
+      usedNames: Record<string, number>
+      lastCheck: 'passed' | 'failed' | null
+      board: Shaped<Board | null>
+      view: 'home' | 'poster' | null
+      poster: Shaped<PosterPrefs>
+      opening: boolean
     }
   }
 }

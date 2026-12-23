@@ -2,6 +2,8 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type {
+  Board,
+  ChatMessage,
   CompactPlan,
   Compacted,
   Decision,
@@ -9,16 +11,31 @@ import type {
   Feedback,
   Forced,
   LastTurn,
+  Lifetime,
   LogEntry,
+  PosterPrefs,
   RouterMode,
   RouterStats,
   ModelTier,
   TurnLock,
 } from '../types'
 import {
-  COMPACTED,
   COMPACT_KEEP,
+  PAYS_FROM,
+  addCall,
+  addDay,
+  compactedSize,
+  longFrom,
+  routesOf,
+  splitCost,
   EMPTY_STATS,
+  FRESH_NOTE,
+  SEPARATE_SYSTEM,
+  TIERS,
+  addLifetimeStats,
+  asIfStayed,
+  parseSeparate,
+  rank,
   LABEL,
   LONG_CHAT_STEP,
   MIN_LONG_CHAT,
@@ -63,12 +80,20 @@ import {
   tierOf,
 } from './route'
 import type { CacheTtl } from './route'
+import { PANE, drawDashboard, resultsOf } from './dashboard'
+import { applyProof, checkResult, recordOf, trialOf } from './evidence'
+import { addReadings, drawnLimits, freshest, limitNotice, longChatLimit, readLimits, worst } from './limits'
+import type { Readings } from './limits'
+import { isMood, posterPage } from './poster'
+import { loadedConnectors, readSetup, usedName } from './setup'
+import type { Used } from './setup'
 
 const P = 'model-router'
 
 // What you chose (off, pinned, your answers) is written with `lasts: 'transcript'`, so it holds when the chat is resumed.
 // Bump a shape tag when that value's fields change: older stored values are then read as the initial one.
-const decision = atom({ plugin: 'model-router', key: 'decision' } as const, null, { shape: 'decision-1' })
+// -2: in a declined decision `tier` became the model kept. Read the old way, a "no" to Sonnet moved a chat to Sonnet.
+const decision = atom({ plugin: 'model-router', key: 'decision' } as const, null, { shape: 'decision-2' })
 const stats = atom({ plugin: 'model-router', key: 'stats' } as const, EMPTY_STATS, { shape: 'stats-1' })
 const mode = atom({ plugin: 'model-router', key: 'mode' } as const, 'auto' as RouterMode)
 const forced = atom({ plugin: 'model-router', key: 'forced' } as const, null as Forced | null)
@@ -86,17 +111,40 @@ const alwaysSwitch = atom({ plugin: 'model-router', key: 'alwaysSwitch' } as con
 // How many tokens the chat held at its last model call, and at the last long-chat notice.
 const context = atom({ plugin: 'model-router', key: 'context' } as const, 0)
 const longChatTold = atom({ plugin: 'model-router', key: 'longChatTold' } as const, 0)
+// The open chat message by message, and whether its next call is the first since a compaction.
+const messages = atom({ plugin: 'model-router', key: 'messages' } as const, [] as readonly ChatMessage[], { shape: 'messages-1' })
+const justCompacted = atom({ plugin: 'model-router', key: 'justCompacted' } as const, false)
 const compactPlan = atom({ plugin: 'model-router', key: 'compactPlan' } as const, 'no' as CompactPlan)
 const compacted = atom({ plugin: 'model-router', key: 'compacted' } as const, null as Compacted | null)
 
 // The full id of the model that answered last, for prices.
 const answering = atom({ plugin: 'model-router', key: 'answering' } as const, null as string | null)
 
+// How often you kept a separate task in this chat, and the connectors and skills used since the last save.
+const freshNo = atom({ plugin: 'model-router', key: 'freshNo' } as const, 0)
+const usedNames = atom({ plugin: 'model-router', key: 'usedNames' } as const, {} as Record<string, number>)
+// How the last test run of this turn ended.
+const lastCheck = atom({ plugin: 'model-router', key: 'lastCheck' } as const, null as 'passed' | 'failed' | null)
+// The dashboard: what it draws, and which of its two pages is open (null: closed).
+const board = atom({ plugin: 'model-router', key: 'board' } as const, null, { shape: 'board-2' })
+const view = atom({ plugin: 'model-router', key: 'view' } as const, null as 'home' | 'poster' | null)
+const poster = atom({ plugin: 'model-router', key: 'poster' } as const, { theme: 'yellow', name: '' } as PosterPrefs, { shape: 'poster-2' })
+// True for the drawing that opens the dashboard: it moves once, and never again.
+const opening = atom({ plugin: 'model-router', key: 'opening' } as const, false)
+
 // -3: totals under -2 took credit for helper agents Claude ran on cheaper models by itself.
 const LIFETIME = 'lifetime-stats-3'
 const LOG = 'decision-log-1'
 const PRICES = 'price-scales-1'
 const LOG_MAX = 300
+const USED = 'used-1'
+const POSTER = 'poster-1'
+const LIMITS_TOLD = 'limits-told-1'
+const TRIALS = 'trial-count-1'
+const WELCOMED = 'welcomed-1'
+const DAYS = 'days-1'
+const READINGS = 'limit-readings-1'
+const AFTER = 'after-compact-1'
 const FEEDBACK = 'quality-signals-2'
 /** Where 0.3.0 kept signals, with message text. */
 const OLD_FEEDBACK = 'quality-signals-1'
@@ -143,6 +191,10 @@ type Config = {
   offerAlwaysCompact: boolean
   switchNotice: boolean
   keepMessageText: boolean
+  suggestFreshChat: boolean
+  tryCheaper: boolean
+  limitWarnings: boolean
+  sharePoster: boolean
   classifierTimeoutMs: number
 }
 
@@ -166,6 +218,10 @@ function config(options: Readonly<Record<string, unknown>>): Config {
     escalateAfter: Math.max(1, Math.round(n('escalateAfter', 2))),
     judgeReactions: b('judgeReactions', false),
     longChatTokens: long <= 0 ? 0 : Math.max(MIN_LONG_CHAT, long),
+    suggestFreshChat: b('suggestFreshChat', false),
+    tryCheaper: b('tryCheaper', false),
+    limitWarnings: b('limitWarnings', true),
+    sharePoster: b('sharePoster', true),
     classifierTimeoutMs: 4000,
   }
 }
@@ -192,7 +248,7 @@ const snip = (text: string) => text.replace(/\s+/g, ' ').slice(0, 60)
 
 async function addLifetime($: EngineInterface, delta: Partial<RouterStats>): Promise<void> {
   const now = await $.clock.now()
-  await change($, LIFETIME, prev => addStats(prev && typeof prev === 'object' && 'turns' in prev ? (prev as RouterStats) : { ...EMPTY_STATS, since: now }, delta))
+  await change($, LIFETIME, prev => addLifetimeStats(prev && typeof prev === 'object' && 'turns' in prev ? (prev as Lifetime) : { ...EMPTY_STATS, since: now }, delta, now))
 }
 
 async function bumpStats($: EngineInterface, delta: Partial<RouterStats>): Promise<void> {
@@ -213,6 +269,7 @@ async function logDecision($: EngineInterface, snippet: string, d: Decision): Pr
     delegate: d.delegate,
     source: d.source,
     reason: d.held ?? d.reason,
+    ...(d.wanted ? { wanted: d.wanted } : {}),
   }
   await change($, LOG, append(entry, LOG_MAX)).catch(() => undefined)
 }
@@ -222,7 +279,7 @@ async function logDecision($: EngineInterface, snippet: string, d: Decision): Pr
 async function recordTurn(
   $: EngineInterface,
   e: { turnId: string; answer: string; isAborted: boolean },
-  judge: { on: boolean; timeoutMs: number; keepText: boolean; keepAnswer: boolean },
+  judge: { on: boolean; timeoutMs: number; keepText: boolean; keepAnswer: boolean; keepResults: boolean },
 ): Promise<void> {
   const prev = await read($, lastTurn)
   const text = await read($, reaction)
@@ -257,7 +314,21 @@ async function recordTurn(
   if (judge.on && e.isAborted) {
     await addFeedback($, { signal: 'interrupted', tier: ran, routed: turn.routed, ...(turn.source ? { source: turn.source } : {}), by: 'you', snippet: '' })
   }
+  // Where the turn's last test run ended is a result, whatever anyone says about it.
+  const check = await read($, lastCheck)
+  await update($, lastCheck, () => null)
+  if (check !== null && judge.keepResults) {
+    await addFeedback($, { signal: check === 'passed' ? 'checks-passed' : 'checks-failed', tier: ran, routed: turn.routed, ...(turn.source ? { source: turn.source } : {}), ...(turn.kind ? { kind: turn.kind } : {}), by: 'checks', snippet: '' })
+  }
   await update($, lastTurn, () => turn)
+}
+
+/** What this chat would hold once compacted: as seen here before, or its own setup and a summary. */
+async function sizeAfter($: EngineInterface): Promise<number> {
+  const seen = (await $.store.get(AFTER).catch(() => undefined)) as number[] | undefined
+  if (seen?.length) return compactedSize(seen)
+  const b = (await $.session.usage({ breakdown: 'summary' })).context.breakdown
+  return compactedSize(undefined, b ? readSetup(b, undefined, 0).base : undefined)
 }
 
 /**
@@ -269,46 +340,178 @@ async function offerCompact(
   $: EngineInterface,
   // `model` answers the messages; `session` is the one you selected, which does the compacting.
   c: { model: string; session: string; tokens: number; ttl: CacheTtl | undefined; limit: number; withAlways: boolean },
-): Promise<void> {
+): Promise<'fresh' | undefined> {
   const { model, tokens, limit } = c
-  if (limit <= 0) return
+  if (limit <= 0) return undefined
   const told = await read($, longChatTold)
-  if (tokens < limit) {
-    if (told !== 0) await update($, longChatTold, () => 0, { lasts: 'transcript' }) // compacted
-    return
-  }
-  if (c.withAlways && (await read($, compactPlan)) === 'always') return
-  if (told !== 0 && tokens < told + LONG_CHAT_STEP) return
+  // Much smaller than when it was last pointed out: compacted since. (The limit itself moves with your plan's.)
+  if (told !== 0 && tokens < told / 2) await update($, longChatTold, () => 0, { lasts: 'transcript' })
+  if (tokens < limit) return undefined
+  if (c.withAlways && (await read($, compactPlan)) === 'always') return undefined
+  if (told !== 0 && tokens < told + LONG_CHAT_STEP) return undefined
+  const left = await sizeAfter($)
+  if (tokens < left * PAYS_FROM) return undefined
   await update($, longChatTold, () => tokens, { lasts: 'transcript' })
   const now = money(chatCost(model, tokens).turn)
-  const after = money(chatCost(model, COMPACTED).turn)
+  const after = money(chatCost(model, left).turn)
   await bumpStats($, { offers: 1 })
   const once = 'Compact after this reply'
   const always = `Always at ${kTokens(limit)} in this chat`
+  const fresh = 'New task: use a fresh chat'
   try {
     const answer = await $.ui.ask(
       `This chat holds ${kTokens(tokens)} tokens, and re-reading them costs about ${now} on every message (an estimate). Compacting it to a summary costs about ${money(compactCost(c.session, tokens, c.ttl, tierOf(c.session) === tierOf(model)))} once, then about ${after} a message. Finer details of earlier work are lost. Compact it?`,
-      { header: 'Long chat', options: c.withAlways ? [once, always, 'Keep it whole'] : [once, 'Keep it whole'] },
+      { header: 'Long chat', options: [once, fresh, ...(c.withAlways ? [always] : []), 'Keep it whole'] },
     )
+    if (answer === fresh) return 'fresh'
     if (answer === once) await update($, compactPlan, () => 'once' as CompactPlan, { lasts: 'transcript' })
     if (answer === always) await update($, compactPlan, () => 'always' as CompactPlan, { lasts: 'transcript' })
   } catch {
     // Dismissed, or nobody to ask.
     $.ui.toast(`This chat holds ${kTokens(tokens)} tokens: about ${now} a message to re-read. /compact or a new chat for the next task is much cheaper.`)
+  }  return undefined
+}
+
+/** A separate task in a long chat pays for everything said before it. Offer it a chat of its own. */
+async function offerFresh($: EngineInterface, c: { model: string; tokens: number; text: string; ms: number }): Promise<boolean> {
+  const prev = await read($, lastTurn)
+  if (!prev?.answerTail) return false
+  const prompt = `PREVIOUS REPLY (its end):\n…${prev.answerTail.slice(-1500)}\n\nNEW MESSAGE:\n${c.text.slice(0, 4000)}\n\nWord:`
+  if (!parseSeparate(await askHaiku($, SEPARATE_SYSTEM, prompt, c.ms))) return false
+  const yes = 'Use a fresh chat'
+  try {
+    const answer = await $.ui.ask(
+      `This looks like a separate task. In this ${kTokens(c.tokens)}-token chat, every message about it re-reads the rest for about ${money(chatCost(c.model, c.tokens).turn)}. Claude can hand it to a fresh chat with a short brief. Do that?`,
+      { header: 'New task', options: [yes, 'Do it here'] },
+    )
+    if (answer === yes) return true
+    await update($, freshNo, n => n + 1, { lasts: 'transcript' })
+  } catch {
+    // Dismissed, or nobody to ask: do it here.
   }
+  return false
+}
+
+/** True for the first session to claim `key`, so that several open ones say a thing once between them. */
+async function claim($: EngineInterface, store: string, key: string): Promise<boolean> {
+  let first = false
+  await change($, store, prev => {
+    const list = Array.isArray(prev) ? (prev as string[]) : []
+    first = !list.includes(key)
+    return first ? [...list, key].slice(-20) : list
+  })
+  return first
+}
+
+/** Saves which connectors and skills this session has used since the last time. */
+async function saveUsed($: EngineInterface): Promise<void> {
+  const names = await read($, usedNames)
+  if (Object.keys(names).length === 0) return
+  await update($, usedNames, () => ({}))
+  const now = await $.clock.now()
+  await change($, USED, prev => {
+    const old = prev && typeof prev === 'object' && 'names' in prev ? (prev as Used) : { since: now, names: {} }
+    const next = { ...old.names }
+    for (const [name, n] of Object.entries(names)) next[name] = { n: (next[name]?.n ?? 0) + n, last: now }
+    return { ...old, names: next }
+  })
+}
+
+/** Keeps how far each plan limit has come, for the line the dashboard draws. */
+async function noteLimits($: EngineInterface): Promise<Readings | undefined> {
+  const now = await $.clock.now()
+  const limits = readLimits((await $.session.usage()).rateLimits, now)
+  const held = (await $.store.get(READINGS)) as Readings | undefined
+  if (addReadings(held, limits, now) === held || limits.length === 0) return held
+  let next = held
+  await change($, READINGS, prev => (next = addReadings(prev as Readings | undefined, limits, now)))
+  return next
+}
+
+/** Reads everything the dashboard draws. `isOpening`: it is about to be shown for the first time. */
+async function refreshBoard($: EngineInterface, isOpening = false): Promise<void> {
+  const now = await $.clock.now()
+  const readings = await noteLimits($).catch(() => undefined)
+  const usage = await $.session.usage({ breakdown: 'summary' })
+  const total = ((await $.store.get(LIFETIME)) as Lifetime | undefined) ?? { ...EMPTY_STATS, since: now }
+  const list = ((await $.store.get(FEEDBACK)) as Feedback[] | undefined) ?? []
+  const used = (await $.store.get(USED)) as Used | undefined
+  const kept = (await $.store.get(POSTER)) as PosterPrefs | undefined
+  if (kept) await update($, poster, () => ({ ...kept, theme: isMood(kept.theme) ? kept.theme : 'yellow' }))
+  const b = usage.context.breakdown
+  const models = TIERS.map(tier => {
+    const mine = list.filter(f => f.tier === tier && !startsInjected(f.snippet))
+    const count = (...signals: Feedback['signal'][]) => mine.filter(f => signals.includes(f.signal)).length
+    return { tier, judged: count('accepted', 'correction', 'doubt'), corrected: count('correction'), passed: count('checks-passed'), failed: count('checks-failed') }
+  }).filter(m => m.judged + m.passed + m.failed > 0)
+  if (b) {
+    // Remember since when each connector has been loaded, to tell a new one from an unused one.
+    const loaded = loadedConnectors(b)
+    if (loaded.some(name => used?.seen?.[name] === undefined)) {
+      await change($, USED, prev => {
+        const old = prev && typeof prev === 'object' && 'names' in prev ? (prev as Used) : { since: now, names: {} }
+        return { ...old, seen: { ...Object.fromEntries(loaded.map(name => [name, now])), ...old.seen } }
+      })
+    }
+  }
+  const setup = b ? readSetup(b, used, now) : null
+  const next: Board = {
+    at: now,
+    total,
+    limits: drawnLimits(readLimits(freshest(usage.rateLimits, readings), now), readings),
+    days: ((await $.store.get(DAYS)) as Board['days'] | undefined) ?? {},
+    routes: routesOf(((await $.store.get(LOG)) as LogEntry[] | undefined) ?? []),
+    chat: await read($, messages),
+    after: compactedSize((await $.store.get(AFTER)) as number[] | undefined, setup?.base),
+    models,
+    setup,
+  }
+  await update($, opening, () => isOpening)
+  await update($, board, () => next)
+}
+
+async function openDashboard($: EngineInterface, page: 'home' | 'poster'): Promise<boolean> {
+  await update($, view, () => page)
+  await refreshBoard($, true)
+  const opened = await $.ui.open({ id: PANE, title: 'Model router' })
+  return opened.isPlaced
+}
+
+/** Writes the poster page to the Claude folder and opens it in the browser. Returns where it is. */
+async function sharePosterPage($: EngineInterface): Promise<string> {
+  const b = await read($, board)
+  if (b === null) throw new Error('nothing read yet')
+  const windows = (await $.env.get('OS')) === 'Windows_NT'
+  const home = (windows ? await $.env.get('USERPROFILE') : await $.env.get('HOME')) ?? '.'
+  const folder = (await $.env.get('CLAUDE_CONFIG_DIR')) ?? `${home}/.claude`
+  const path = `${folder}/model-router-poster.html`
+  await $.fs.write(path, posterPage(resultsOf(b), b.at, await read($, poster)))
+  const openers = windows ? [['cmd', '/c', 'start', '', path.replace(/\//g, '\\')]] : [['open', path], ['xdg-open', path]]
+  for (const argv of openers) {
+    try {
+      if ((await $.process.run(argv, { timeoutMs: 8000 })).exitCode === 0) return path
+    } catch {
+      // Not this system's opener.
+    }
+  }
+  $.ui.toast(`Your card is ready to share: open ${path} in a browser.`, { timeoutMs: 12_000 })
+  return path
 }
 
 /** Compacts at the end of a turn when you asked for it. `/compact` is the one way that works in every kind of session. */
-async function compactIfPlanned($: EngineInterface, limit: number, mayAlways: boolean): Promise<void> {
+async function compactIfPlanned($: EngineInterface, c: { longChat: number; warns: boolean; mayAlways: boolean }): Promise<void> {
   const plan = await read($, compactPlan)
-  if (plan === 'always' && !mayAlways) return
+  if (plan === 'always' && !c.mayAlways) return
   const before = await read($, context)
-  if (plan === 'no' || limit <= 0 || before < limit || (await read($, mode)) === 'off') return
+  if (plan === 'no' || c.longChat <= 0 || (await read($, mode)) === 'off') return
+  const { context: window, promptCache, rateLimits } = await $.session.usage({ breakdown: 'summary' })
+  // A yes stands for the chat it was asked about, whatever the limit was then. "Always" goes by the limit of now.
+  const level = c.warns ? (worst(readLimits(rateLimits, await $.clock.now()))?.level ?? 'ok') : 'ok'
+  if (before < (plan === 'once' ? MIN_LONG_CHAT : Math.max(longChatLimit(c.longChat, level, MIN_LONG_CHAT), (await sizeAfter($)) * PAYS_FROM))) return
   // First, so the compaction's own turn cannot start another.
   await update($, context, () => 0)
   if (plan === 'once') await update($, compactPlan, () => 'no' as CompactPlan, { lasts: 'transcript' })
   try {
-    const { context: window, promptCache } = await $.session.usage({ breakdown: 'summary' })
     const autoCompactAt = window.breakdown?.autoCompactThreshold ?? window.window
     await $.command.run({ command: 'compact', args: COMPACT_KEEP })
     await update($, compacted, () => ({ before, autoCompactAt }))
@@ -328,11 +531,12 @@ async function countCompacted($: EngineInterface, model: string, tokens: number)
     // The first call since: what is gone is what the compaction dropped.
     const dropped = c.before - tokens
     await update($, compacted, () => (dropped > 0 ? { ...c, dropped } : null))
-    if (dropped > 0) await bumpStats($, { chatSavedUsd: compactedCallSaving(model, tokens, dropped, c.autoCompactAt) })
+    const saved = dropped > 0 ? compactedCallSaving(model, tokens, dropped, c.autoCompactAt) : 0
+    if (saved > 0) await bumpStats($, { chatSavedUsd: saved, sparedTokens: dropped })
     return
   }
   const saved = compactedCallSaving(model, tokens, c.dropped, c.autoCompactAt)
-  if (saved > 0) await bumpStats($, { chatSavedUsd: saved })
+  if (saved > 0) await bumpStats($, { chatSavedUsd: saved, sparedTokens: c.dropped })
 }
 
 /** With `keepMessageText` off nothing you wrote stays on disk, what earlier versions kept included. */
@@ -364,6 +568,7 @@ async function resume($: EngineInterface): Promise<void> {
   await update($, turnedDown, () => [], { lasts: 'transcript' })
   await update($, alwaysSwitch, () => false, { lasts: 'transcript' })
   await update($, compactPlan, () => 'no' as CompactPlan, { lasts: 'transcript' })
+  await update($, freshNo, () => 0, { lasts: 'transcript' })
   // Take whatever model is selected now as the new baseline.
   await update($, sessionModel, () => null)
 }
@@ -410,12 +615,14 @@ async function registerAgents($: EngineInterface): Promise<void> {
 }
 
 const HELP = [
+  '/router dashboard  your costs, limits and models, in a pane',
+  '/router poster     a card of your results to share',
   '/router            what is on, and the last decision',
   '/router stats      this session and all-time costs and savings',
   '/router report     totals to share: counts and estimates, no message text',
   '/router auto       resume after /router off or force, and forget earlier answers',
   '/router off        stop everything the router does',
-  '/router force <haiku|sonnet|opus> [low|medium|high]   pin a model until /router auto',
+  '/router force <haiku|sonnet|opus|fable> [low|medium|high]   pin a model until /router auto',
 ]
 const HELP_SUGGEST = [
   '/router log        the last 15 decisions',
@@ -424,20 +631,20 @@ const HELP_SUGGEST = [
 
 export const register: Register = (on, options) => {
   const cfg = config(options)
-  const help = [...HELP, ...(cfg.suggestModels ? HELP_SUGGEST : [])].join('\n')
+  const help = [...HELP.filter(l => cfg.sharePoster || !l.startsWith('/router poster')), ...(cfg.suggestModels ? HELP_SUGGEST : [])].join('\n')
 
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'router',
-      description: 'Long-chat costs and model choice: status, stats, report, auto, off, force <model> [effort]',
-      argumentHint: '[stats|report|auto|off|force <model> [effort]]',
+      description: `Long-chat costs and model choice: dashboard, ${cfg.sharePoster ? 'poster, ' : ''}stats, report, auto, off, force <model> [effort]`,
+      argumentHint: `[dashboard|${cfg.sharePoster ? 'poster|' : ''}stats|report|auto|off|force <model> [effort]]`,
     })
     // Each on its own: one that fails must not stop the next.
     await $.store.get(PRICES).then(loadPriceScales).catch(() => undefined) // else the list prices will do
     await $.store.delete(OLD_FEEDBACK).catch(() => undefined)
     if (!cfg.keepMessageText) await dropStoredText($)
     if (cfg.suggestModels) await registerAgents($)
-    if (cfg.badMaxTier !== undefined) $.ui.toast(`Model router: the setting maxTier is "${cfg.badMaxTier}". Use haiku, sonnet or opus. Suggestions are off until then.`, { timeoutMs: 12_000 })
+    if (cfg.badMaxTier !== undefined) $.ui.toast(`Model router: the setting maxTier is "${cfg.badMaxTier}". Use haiku, sonnet, opus or fable. Suggestions are off until then.`, { timeoutMs: 12_000 })
     try {
       const model = await $.session.model()
       const known = await read($, sessionModel)
@@ -445,7 +652,18 @@ export const register: Register = (on, options) => {
     } catch {
       // No model yet; prompt.submit records it.
     }
-    return next(e)
+    const res = await next(e)
+    try {
+      // Once ever, in the first session with someone at it: show where the numbers live.
+      // Where there was no room to draw it, a later session tries again.
+      if (e.surface !== null && (await claim($, WELCOMED, 'dashboard'))) {
+        if (!(await openDashboard($, 'home'))) await $.store.delete(WELCOMED)
+      }
+      else if ((await read($, view)) !== null) await refreshBoard($)
+    } catch {
+      // /router dashboard opens it.
+    }
+    return res
   })
 
   on('prompt.submit', async ($, e, next) => {
@@ -482,18 +700,33 @@ export const register: Register = (on, options) => {
     const m = await read($, mode)
     const usage = await $.session.usage()
     const tokens = usage.context.tokens ?? 0
+    const clock = await $.clock.now()
+    const limit = worst(readLimits(usage.rateLimits, clock))
+    const level = cfg.limitWarnings ? (limit?.level ?? 'ok') : 'ok'
     // A long chat costs the same whoever picks the model: offered while suggestions are paused too.
     if (m !== 'off') {
+      if (limit && level !== 'ok') {
+        // Each window and level once, whichever session gets there first.
+        const key = `${limit.kind} ${level} ${Math.round((limit.resetsAt ?? 0) / 3_600_000)}`
+        if (await claim($, LIMITS_TOLD, key).catch(() => false)) $.ui.toast(limitNotice(limit, clock, cfg.longChatTokens > 0), { timeoutMs: 15_000 })
+      }
       const pinned = await read($, forced)
-      const last = (await read($, running)) === null ? null : await read($, answering)
-      await offerCompact($, {
-        model: pinned ? pinned.tier : cfg.suggestModels && last !== null ? last : now,
-        session: now,
-        tokens,
-        ttl: usage.promptCache?.ttl,
-        limit: cfg.longChatTokens,
-        withAlways: cfg.offerAlwaysCompact,
-      })
+      const lastModel = (await read($, running)) === null ? null : await read($, answering)
+      const model = pinned ? pinned.tier : cfg.suggestModels && lastModel !== null ? lastModel : now
+      const longAt = longChatLimit(cfg.longChatTokens, level, MIN_LONG_CHAT)
+      let isFresh = false
+      if (cfg.suggestFreshChat && longAt > 0 && tokens >= longAt / 2 && text.length >= 20 && !isFollowUp(text) && (await read($, freshNo)) < 2) {
+        isFresh = await offerFresh($, { model, tokens, text: withoutPastes(text), ms: cfg.classifierTimeoutMs })
+      }
+      isFresh ||= (await offerCompact($, { model, session: now, tokens, ttl: usage.promptCache?.ttl, limit: longAt, withAlways: cfg.offerAlwaysCompact })) === 'fresh'
+      if (isFresh) {
+        // Handing over takes a call or two: on the model that holds this chat, not back on yours uncached.
+        const holds = cfg.suggestModels ? await read($, running) : null
+        const handover: Decision | null = holds === null ? null : { tier: holds, effort: 'medium', delegate: 'inline', reason: 'handing a new task over', source: 'follow-up', declined: true }
+        await update($, decision, () => handover)
+        await bumpStats($, { freshStarts: 1 })
+        return next({ ...e, context: [...(e.context ?? []), FRESH_NOTE] })
+      }
     }
     if (!cfg.suggestModels) return next(e)
 
@@ -507,12 +740,12 @@ export const register: Register = (on, options) => {
       return next(e)
     }
 
-    // A model outside Haiku, Sonnet and Opus (Fable, say) was picked on purpose and cannot be ranked
-    // against them: leave it alone unless you name a model yourself.
+    // A model the router cannot rank, or Fable where maxTier stops below it, was picked on purpose:
+    // leave it alone unless you name a model yourself.
     const selected = tierOf(now)
     const last = await read($, decision)
     const named = f !== null || detectOverride(text)?.tier !== undefined
-    const unranked = Boolean(now) && selected === 'other' && !named
+    const unranked = Boolean(now) && (selected === 'other' || rank(selected) > Math.max(rank('opus'), rank(cfg.maxTier))) && !named
     // "yes" with nothing routed before it (after a command, or a reload): no reason to move.
     if (unranked || (f === null && last === null && isFollowUp(text))) {
       await update($, decision, () => null)
@@ -544,11 +777,22 @@ export const register: Register = (on, options) => {
       }
     }
 
-    if (cfg.judgeReactions) d = raiseIfTroubled(d, troubledKinds(((await $.store.get(FEEDBACK).catch(() => undefined)) as Feedback[] | undefined) ?? []))
+    const evidence = ((await $.store.get(FEEDBACK).catch(() => undefined)) as Feedback[] | undefined) ?? []
+    if (cfg.judgeReactions) d = raiseIfTroubled(d, troubledKinds(evidence))
+    if (cfg.tryCheaper) d = applyProof(d, evidence)
+    // With a plan limit nearly gone Fable is not worth suggesting: it writes at twice the price of Opus.
+    if (level === 'tight' && d.tier === 'fable' && (d.source === 'heuristic' || d.source === 'classifier')) d = { ...d, tier: 'opus', reason: `${d.reason} (Fable waits until your ${limit?.name ?? 'limit'} resets)` }
 
     // Before any reply is seen (new session, reload) nothing is "running" yet: treat the model the person
     // selected as the one holding the cache, so a first message cannot drop a long chat to a cheaper model.
     const baseline = (await read($, running)) ?? (selected === 'other' ? null : selected)
+    // Now and then, early in a chat, ask to try the cheaper model on work it has no record on yet.
+    if (cfg.tryCheaper && baseline !== null && tokens < cfg.switchContextTokens && trialOf(d, evidence, 0)) {
+      let turn = 0
+      await change($, TRIALS, prev => (turn = (typeof prev === 'number' ? prev : 0) + 1)).catch(() => undefined)
+      const t = trialOf(d, evidence, turn)
+      if (t) d = { ...d, tier: t.tier, source: 'trial', kind: t.kind, reason: `a trial: is ${LABEL[t.tier]} good enough for "${t.kind}"? ${t.done} result${t.done === 1 ? '' : 's'} so far` }
+    }
     const guarded = guardSwitch(d, baseline, tokens, cfg.switchContextTokens, usage.promptCache?.ttl)
     if (guarded.held) delta.heldSwitches = 1
     if (d.source === 'escalation') delta.escalations = 1
@@ -568,7 +812,8 @@ export const register: Register = (on, options) => {
       const no = `Stay on ${current}`
       const everyTime = 'Always switch in this chat'
       let answer: string | undefined
-      if (always) answer = yes
+      // A trial is always asked about, whatever was agreed on suggestions.
+      if (always && d.source !== 'trial') answer = yes
       else if (mayAsk) try {
         const saving = baseline ? turnSaving(baseline, d.tier, tokens, d.effort, usage.promptCache?.ttl).usd : 0
         const cost =
@@ -577,7 +822,7 @@ export const register: Register = (on, options) => {
             : ''
         answer = await $.ui.ask(`Model router suggests ${LABEL[d.tier]} at ${d.effort} effort for this message (${d.reason}).${cost} Switch?`, {
           header: 'Model',
-          options: [yes, no, everyTime],
+          options: d.source === 'trial' ? [yes, no] : [yes, no, everyTime],
         })
         if (answer === everyTime) {
           await update($, alwaysSwitch, () => true, { lasts: 'transcript' })
@@ -588,11 +833,11 @@ export const register: Register = (on, options) => {
       }
       if (answer !== yes) {
         // Record the model that really runs, so a "yes, go on" after this neither moves nor asks again.
-        d = { ...d, tier: baseline ?? d.tier, declined: true, held: mayAsk ? `you kept ${current}` : `kept ${current}: you said no to ${LABEL[suggested]} in this chat` }
+        d = { ...d, tier: baseline ?? d.tier, declined: true, ...(d.source === 'trial' ? {} : { wanted: { tier: suggested, why: 'you' as const } }), held: mayAsk ? `you kept ${current}` : `kept ${current}: you said no to ${LABEL[suggested]} in this chat` }
       }
-      if (answer === no) await update($, turnedDown, list => (list.includes(suggested) ? list : [...list, suggested]), { lasts: 'transcript' })
+      if (answer === no && d.source !== 'trial') await update($, turnedDown, list => (list.includes(suggested) ? list : [...list, suggested]), { lasts: 'transcript' })
       // A dismissed question says nothing; only a real answer is a signal.
-      if (answer !== undefined && !always) {
+      if (answer !== undefined && !(always && d.source !== 'trial')) {
         await addFeedback($, {
           signal: answer === yes ? 'switch-accepted' : 'switch-declined',
           tier: suggested,
@@ -669,22 +914,45 @@ export const register: Register = (on, options) => {
           await change($, PRICES, prev => ({ ...(typeof prev === 'object' && prev !== null ? prev : {}), [model]: priceScales()[model] }))
         }
         const actual = tierOf(res.usage.model)
-        const steps = { haiku: 0, sonnet: 0, opus: 0, other: 0 }
+        const ranLast = e.agentId === undefined && cfg.suggestModels ? await read($, running) : null
+        const had = ranLast !== null && ranLast !== actual ? await read($, context) : 0
+        const steps = { haiku: 0, sonnet: 0, opus: 0, fable: 0, other: 0 }
         steps[actual] = 1
         await bumpStats($, {
           steps,
           estUsd: estUsd(res.usage.model, res.usage),
           // Only a call the router itself moved can have saved anything: at the price of the model it was moved from.
-          // A helper on a cheaper model, or a model you picked, was not the router's doing.
-          baselineUsd: estUsd(target?.model === undefined ? res.usage.model : e.model, res.usage),
+          // A helper on a cheaper model, or a model you picked, was not the router's doing. Where a move made
+          // this model take in the chat afresh, staying put would have read it from the cache.
+          baselineUsd: estUsd(target?.model === undefined ? res.usage.model : e.model, had > 0 ? asIfStayed(res.usage, had) : res.usage),
         })
+        const names = res.toolUses.flatMap(t => usedName(t.name, t.input) ?? [])
+        if (names.length) await update($, usedNames, had => names.reduce((all, name) => ({ ...all, [name]: (all[name] ?? 0) + 1 }), had))
+        // What the call paid for goes to its day; the main chat's calls also to the message they answer.
+        const prompt = res.usage.input_tokens + res.usage.cache_read_input_tokens + res.usage.cache_creation_input_tokens
+        const isMain = e.agentId === undefined
+        const isCompacted = isMain && (await read($, justCompacted))
+        const before = isMain && !isCompacted ? ((await read($, messages)).at(-1)?.ctx ?? 0) : 0
+        const split = splitCost(res.usage.model, res.usage, before)
+        const at = await $.clock.now()
+        await change($, DAYS, prev => addDay(prev, at, split, isMain && actual !== 'other' && prompt >= longFrom(actual))).catch(() => undefined)
+        if (isMain && actual !== 'other') {
+          await update($, messages, list => addCall(list, { id: e.turnId, tier: actual, prompt, usd: split.usd, isCompacted }), { lasts: 'transcript' })
+          if (isCompacted) {
+            await update($, justCompacted, () => false)
+            await change($, AFTER, append(prompt, 20)).catch(() => undefined)
+          }
+        }
         if (e.agentId === undefined) {
           const u = res.usage
           const tokens = u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens + u.output_tokens
           await update($, context, () => tokens)
           await update($, answering, () => u.model)
           await countCompacted($, u.model, tokens)
-          if (actual !== 'other') await update($, running, () => actual)
+          // The chat's own model is the one you selected or the router moved it to at your word. A skill or a
+          // fallback that ran on another for a turn does not make that one the chat's.
+          const selected = tierOf(await read($, sessionModel))
+          if (actual !== 'other' && (target?.model !== undefined || selected === 'other' || actual === selected)) await update($, running, () => actual)
         }
       }
     } catch {
@@ -693,7 +961,29 @@ export const register: Register = (on, options) => {
     return res
   })
 
+  // How test, lint and build runs of the main chat ended. The call and its result pass through untouched.
+  on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
+    const ran = await next(e)
+    try {
+      const out = ran.result as { stdout?: string; stderr?: string; interrupted?: boolean; backgroundTaskId?: string } | undefined
+      // An error counts only as the command's own exit code: a refused or stopped call says nothing about the tests.
+      const said = ran.isError ? (ran.text ?? '') : ''
+      const isOver = ran.isError ? /\bexit(?:ed with)? code [1-9]/i.test(said) : !out?.interrupted && out?.backgroundTaskId === undefined
+      if (e.agentId === undefined && ran.deny === undefined && isOver) {
+        const check = checkResult(e.command, `${out?.stdout ?? ''}\n${out?.stderr ?? ''}\n${said}`, ran.isError === true)
+        if (check !== undefined) {
+          await update($, lastCheck, () => check)
+          await bumpStats($, check === 'passed' ? { checksPassed: 1 } : { checksFailed: 1 })
+        }
+      }
+    } catch {
+      // Watching never breaks a tool.
+    }
+    return ran
+  }).catch(($, e, next) => next(e))
+
   on('turn.complete', async ($, e, next) => {
+    await saveUsed($).catch(() => undefined)
     if (e.agentId !== undefined) return next(e)
     try {
       await bumpStats($, { turns: 1 })
@@ -706,20 +996,26 @@ export const register: Register = (on, options) => {
         on: cfg.suggestModels && cfg.judgeReactions,
         timeoutMs: cfg.classifierTimeoutMs,
         keepText: cfg.keepMessageText,
-        keepAnswer: cfg.suggestModels && (cfg.judgeReactions || cfg.useClassifier),
+        keepAnswer: cfg.suggestFreshChat || (cfg.suggestModels && (cfg.judgeReactions || cfg.useClassifier)),
+        keepResults: cfg.suggestModels,
       })
     } catch {
       // Recording quality never breaks a turn.
     }
+    if ((await read($, view)) !== null) await refreshBoard($).catch(() => undefined)
+    else await noteLimits($).catch(() => undefined)
     // Not after a stop or an error: you may want to pick that turn up as it stands.
-    if (e.reason === 'answer' && !e.isAborted) await compactIfPlanned($, cfg.longChatTokens, cfg.offerAlwaysCompact)
+    if (e.reason === 'answer' && !e.isAborted) await compactIfPlanned($, { longChat: cfg.longChatTokens, warns: cfg.limitWarnings, mayAlways: cfg.offerAlwaysCompact }).catch(() => undefined)
     return res
   })
 
   // Whoever compacts, what the router counted against the old chat is over.
   on('session.compact', async ($, e, next) => {
     const res = await next(e)
-    if (e.agentId === undefined && e.trigger !== 'precompute' && res.skip === undefined) await forgetSize($).catch(() => undefined)
+    if (e.agentId === undefined && e.trigger !== 'precompute' && res.skip === undefined) {
+      await forgetSize($).catch(() => undefined)
+      await update($, justCompacted, () => true).catch(() => undefined)
+    }
     return res
   })
 
@@ -728,11 +1024,14 @@ export const register: Register = (on, options) => {
     if (e.reason === 'clear' || e.reason === 'resume') {
       try {
         await forgetSize($)
+        await update($, messages, () => [], { lasts: 'transcript' })
+        await update($, justCompacted, () => false)
         await update($, compactPlan, () => 'no' as CompactPlan, { lasts: 'transcript' })
         await update($, turnedDown, () => [], { lasts: 'transcript' })
         await update($, alwaysSwitch, () => false, { lasts: 'transcript' })
         await update($, decision, () => null)
         await update($, lastTurn, () => null)
+        await update($, freshNo, () => 0, { lasts: 'transcript' })
         await update($, reaction, () => null)
         await update($, running, () => null)
       } catch {
@@ -772,12 +1071,20 @@ export const register: Register = (on, options) => {
       return { text: 'Model router: off. The session model handles every message until /router auto.' }
     }
     if (sub === 'force') {
-      if (!isTier(a)) return { text: `Usage: /router force <haiku|sonnet|opus> [low|medium|high]` }
-      const effort: Effort = isEffort(b) ? b : a === 'opus' ? 'high' : a === 'haiku' ? 'low' : 'medium'
+      if (!isTier(a)) return { text: `Usage: /router force <haiku|sonnet|opus|fable> [low|medium|high]` }
+      const effort: Effort = isEffort(b) ? b : rank(a) >= rank('opus') ? 'high' : a === 'haiku' ? 'low' : 'medium'
       await update($, forced, () => ({ tier: a, effort }), { lasts: 'transcript' })
       return { text: `Model router: pinned to ${LABEL[a]} at ${effort} effort until /router auto.` }
     }
-    if (sub === 'stats') {
+    if (sub === 'dashboard' || (sub === 'poster' && cfg.sharePoster)) {
+      try {
+        if (await openDashboard($, sub === 'poster' ? 'poster' : 'home')) return { text: sub === 'poster' ? 'Your card is in the Model router pane.' : 'The dashboard is open.' }
+        if (sub === 'poster') return { text: `Your card, ready to share: ${await sharePosterPage($)}` }
+      } catch {
+        // No pane here: the figures follow as text.
+      }
+    }
+    if (sub === 'stats' || sub === 'dashboard') {
       const s = await read($, stats)
       const life = ((await $.store.get(LIFETIME)) as RouterStats | undefined) ?? EMPTY_STATS
       const usage = await $.session.usage()
@@ -852,6 +1159,7 @@ export const register: Register = (on, options) => {
           {cfg.suggestModels && s.baselineUsd > 0 ? `  ·  saved ~${money(Math.max(0, saved))}` : ''}
           {long ? `  ·  chat ${kTokens(tokens)}, ~${money(chatCost(priced, tokens).turn)} a message to re-read` : ''}{' '}
         </Text>
+        <Button key="dashboard" plain label="Dashboard" onPress={() => openDashboard($, 'home')} />
         {active ? (
           <Button key="pause" plain label="Pause" onPress={() => stop($)} />
         ) : (
@@ -865,5 +1173,54 @@ export const register: Register = (on, options) => {
       </Box>
     )
   })
-}
 
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const page = (await read($, view)) ?? 'home'
+    return drawDashboard(
+      $.ui.resolve(e),
+      {
+        board: await read($, board),
+        view: page === 'poster' && !cfg.sharePoster ? 'home' : page,
+        prefs: await read($, poster),
+        longAt: cfg.longChatTokens,
+        isOpening: await read($, opening),
+        columns: e.props.bodyColumns,
+        // Measured in the desktop app: 86 cells in 766 pixels.
+        cell: e.surface === 'desktop' ? 8.8 : 8,
+        isFull: e.props.placement === 'full',
+        isTerminal: e.surface === 'terminal',
+        canShare: cfg.sharePoster,
+        suggests: cfg.suggestModels,
+      },
+      {
+        refresh: () => refreshBoard($),
+        compact: async () => {
+          try {
+            await $.command.run({ command: 'compact', args: COMPACT_KEEP })
+          } catch {
+            $.ui.toast('Claude is busy. Try again when the reply is done.')
+          }
+        },
+        view: v => update($, view, () => v),
+        full: () => $.ui.open({ id: PANE, title: 'Model router', placement: 'full' }),
+        prefs: async p => {
+          const next = { ...(await read($, poster)), ...p }
+          await update($, poster, () => next)
+          await $.store.set(POSTER, next)
+        },
+        share: async () => {
+          try {
+            await sharePosterPage($)
+          } catch {
+            $.ui.toast('The page for your card could not be written.')
+          }
+        },
+      },
+    )
+  })
+
+  on('ui.close', { id: PANE }, async ($, e, next) => {
+    await update($, view, () => null)
+    return next(e)
+  })
+}

@@ -8,9 +8,15 @@ What it does when nobody changes a setting, what it stores and sends, how to rol
 
 > This chat holds 400k tokens, and re-reading them costs about $0.88 on every message (an estimate). Compacting it to a summary costs about $0.70 once, then about $0.13 a message. Finer details of earlier work are lost. Compact it?
 
-*Compact after this reply* runs Claude Code's own `/compact` when the reply is done. *Keep it whole* leaves the chat alone, and the question comes back only after 200,000 more tokens. A yes counts for that reply alone. What a person chose, `/router off` included, still holds when they reopen the chat.
+*New task: use a fresh chat* asks Claude to hand the task to a new chat with a brief. *Compact after this reply* runs Claude Code's own `/compact` when the reply is done. *Keep it whole* leaves the chat alone, and the question comes back only after 200,000 more tokens. A yes counts for that reply alone. What a person chose, `/router off` included, still holds when they reopen the chat.
 
 **Changing the model by hand.** When re-reading the chat on the new model costs $0.25 or more, a short notice says how much. It never blocks the change.
+
+**Plan limits.** When a 5-hour or weekly limit is nearly used up, or will not last at the person's pace, a notice says so once.
+
+**A dashboard.** `/router dashboard` opens a pane with the person's own plan limits, chat sizes and costs. It opens by itself once, the first time.
+
+**A share card.** The dashboard can turn a person's totals into a picture they may choose to share, for example on LinkedIn. It is made on their computer, holds no messages, file names or project names, and is never sent anywhere by the router. It does show how much they use Claude Code and roughly what it costs. If that should not be public, set `sharePoster` to `false`.
 
 Nothing else happens by default. No message is sized, no model or effort is changed, and no text is sent anywhere it was not already going.
 
@@ -18,13 +24,13 @@ Nothing else happens by default. No message is sized, no model or effort is chan
 
 | | Default | With trial features on |
 |---|---|---|
-| Stored on the person's computer | Counts, token totals and cost estimates | Also the size, model and effort chosen for each message. The first 60 characters of the message only with `keepMessageText` |
-| Sent to a model | Nothing extra | `useClassifier` and `judgeReactions` send the message and the last 1,500 characters of the reply it answers to Haiku, through the account the session already uses |
+| Stored on the person's computer | Counts, token totals, cost estimates per day, how test runs ended, how full each plan limit has been, how big chats are after compacting, and the names of connectors and skills used with how often. The name typed on a share card. With each chat: the size, model, cost and number of calls of its last 150 messages | Also the size, model and effort chosen for each message. The first 60 characters of the message only with `keepMessageText` |
+| Sent to a model | Nothing extra | `useClassifier`, `judgeReactions` and `suggestFreshChat` send the message and the last 1,500 characters of the reply it answers to Haiku, through the account the session already uses |
 | Sent anywhere else | Nothing | Nothing |
 
 Turning `keepMessageText` off also removes text an earlier version stored, the next time a session starts. The store is a file in the person's Claude Code folder, under `plugins/store`.
 
-`/router report` prints totals to share by hand: dates, counts, estimates and which settings are on. It has no names, paths or message text.
+`/router report` prints totals to share by hand: dates, counts, estimates and which settings are on. It has no names, paths, connector names or message text.
 
 ## Prices
 
@@ -65,6 +71,8 @@ On for everyone:
 |---|---|---|
 | `longChatTokens` | `300000` | Size at which it offers to compact. `0` turns the offer off; anything lower than `100000` counts as `100000` |
 | `switchNotice` | `true` | Say what changing the model by hand costs |
+| `limitWarnings` | `true` | Warn before a plan limit runs out |
+| `sharePoster` | `true` | Offer the share card |
 | `showBand` | `true` | Show the cost of a long chat above the prompt |
 
 Trial features, off for everyone:
@@ -74,6 +82,8 @@ Trial features, off for everyone:
 | `suggestModels` | Keyword rules tuned on one person's messages, and unsure about 69% of them |
 | `useClassifier` | 36 of 40 right in a small test labelled by the author. Adds up to 4 seconds to a message, and sends text to Haiku |
 | `judgeReactions` | Agreed with a careful reading on 40 of 50 replies. Sends text to Haiku |
+| `suggestFreshChat` | On 40 real messages it raised no false alarms, and missed the one separate task among them. Sends text to Haiku |
+| `tryCheaper` | Asks to use a weaker model on real work now and then, to learn from the result |
 | `offerAlwaysCompact` | Compacts without asking each time. Nobody has measured what the summaries lose |
 | `keepMessageText` | Useful for looking into decisions; stores message text |
 
@@ -94,6 +104,6 @@ Keep it if cost per turn is clearly lower and few people lost work that mattered
 
 ## Before you approve it
 
-- Have a person who did not write it review the code. It is about 1,700 lines in `hooks/`, with no dependencies and no network calls of its own. An independent AI review found ten defects in the first draft of 0.8.0. All ten are fixed, each with a test, but that is not a substitute.
+- Have a person who did not write it review the code. It is about 3,000 lines in `hooks/`, with no dependencies and no network calls of its own. Independent AI reviews of 0.8.0 and 0.9.0 found about twenty defects in the drafts. They are fixed, most with a test, but that is not a substitute.
 - It has been run in the real terminal app and in app-style sessions, against a stand-in for the API, including real compactions and reopened chats. Long daily use by several people has not been tested, nor how good the summaries are.
 - Prices moving to negotiated rates is covered by tests, not yet by a run with a real `modelPricing` setting.

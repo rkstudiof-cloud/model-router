@@ -1,7 +1,7 @@
 {
   "name": "model-router",
-  "version": "0.8.1",
-  "description": "Shows what long chats cost and compacts them when you say so. Can also suggest a model for each message.",
+  "version": "0.10.2",
+  "description": "A dashboard for what Claude Code costs you, with long chats compacted when you say so and a card of your results to share. Can also suggest a model for each message.",
   "types": "./types/index.d.ts",
   "userConfig": {
     "longChatTokens": {
@@ -9,6 +9,12 @@
       "title": "Context size that counts as a long chat",
       "default": 300000,
       "description": "Above this many tokens, the router tells you what re-reading the chat costs on each message and offers to compact it after the reply, once and again each time it grows by 200k. 0 turns it off; anything lower than 100000 counts as 100000."
+    },
+    "limitWarnings": {
+      "type": "boolean",
+      "title": "Warn before a plan limit runs out",
+      "default": true,
+      "description": "Says so once when your 5-hour or weekly limit is nearly used up or will not last at this pace, and offers to compact chats sooner until it resets."
     },
     "switchNotice": {
       "type": "boolean",
@@ -22,11 +28,23 @@
       "default": true,
       "description": "Shows a one-line band above the prompt: what a long chat costs and, with suggestions on, the model picked for your last message."
     },
+    "sharePoster": {
+      "type": "boolean",
+      "title": "Offer a card of your results to share",
+      "default": true,
+      "description": "Adds a share card to the dashboard: a picture with totals only, made on this computer. Off: no card."
+    },
     "offerAlwaysCompact": {
       "type": "boolean",
       "title": "Trial: offer to always compact",
       "default": false,
       "description": "Adds an answer that compacts the chat every time it gets long, without asking again in that chat."
+    },
+    "suggestFreshChat": {
+      "type": "boolean",
+      "title": "Trial: spot separate tasks",
+      "default": false,
+      "description": "In a long chat, sends your message and the end of the last reply to Haiku to see whether it starts a separate task, and offers to give it a fresh chat."
     },
     "suggestModels": {
       "type": "boolean",
@@ -46,6 +64,12 @@
       "default": false,
       "description": "Sends the end of each reply and your next message to Haiku, which records accepted, correction, doubt or none. Kinds of task you often correct get more effort. Off: nothing is recorded. Needs suggestModels."
     },
+    "tryCheaper": {
+      "type": "boolean",
+      "title": "Trial: test cheaper models now and then",
+      "default": false,
+      "description": "On about one in five suitable messages at the start of a chat, asks to try the next cheaper model. Once both have 20 results on a kind of task and the cheaper one does as well, it becomes the pick. Never for security, migrations, architecture or hard debugging. Needs suggestModels."
+    },
     "keepMessageText": {
       "type": "boolean",
       "title": "Keep the start of each message on this computer",
@@ -55,7 +79,7 @@
     "maxTier": {
       "type": "string",
       "title": "Highest model the router may pick",
-      "description": "The router never picks a model above this one on its own. Your own overrides can still go higher. One of: haiku, sonnet, opus.",
+      "description": "The router never picks a model above this one on its own. Your own overrides can still go higher. One of: haiku, sonnet, opus, fable. Fable is suggested only for the hardest work at the start of a chat, or when fixes keep failing on Opus.",
       "default": "opus"
     },
     "switchContextTokens": {

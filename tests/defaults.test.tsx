@@ -74,7 +74,8 @@ test('a compaction is counted at its cost, then at what each later call saves', 
 })
 
 test('savings are claimed only below the size the engine compacts at by itself', { options: { longChatTokens: 150_000 } }, async ($, on) => {
-  const w: World = { model: OPUS, contextTokens: 160_000, compact: 0 }
+  // Chats here come down to 60k: known from earlier compactions.
+  const w: World = { model: OPUS, contextTokens: 160_000, compact: 0, disk: { 'after-compact-1': [60_000] } }
   world(on, w, [], [])
   await $.session.start(START)
   await turn($, w, 't1', 160_000)
@@ -224,7 +225,7 @@ test('Pause lets go of a pinned model, and Resume starts clean', async ($, on) =
 })
 
 test('a compaction by hand ends the savings count', { options: { longChatTokens: 150_000 } }, async ($, on) => {
-  const w: World = { model: OPUS, contextTokens: 160_000, compact: 0 }
+  const w: World = { model: OPUS, contextTokens: 160_000, compact: 0, disk: { 'after-compact-1': [60_000] } }
   world(on, w, [], [])
   await $.session.start(START)
   await turn($, w, 't1', 160_000)
@@ -237,7 +238,7 @@ test('a compaction by hand ends the savings count', { options: { longChatTokens:
 })
 
 test('after /clear nothing carries over to the new chat', { options: { longChatTokens: 150_000 } }, async ($, on) => {
-  const w: World = { model: OPUS, contextTokens: 160_000, compact: 0 }
+  const w: World = { model: OPUS, contextTokens: 160_000, compact: 0, disk: { 'after-compact-1': [60_000] } }
   world(on, w, [], [])
   await $.session.start(START)
   await turn($, w, 't1', 160_000)
@@ -287,7 +288,7 @@ test('pinned to Sonnet, the question prices Sonnet, and the compaction on the mo
 })
 
 test('a limit too low to pay is raised to 100k', { options: { longChatTokens: 300 } }, async ($, on) => {
-  const w: World = { model: OPUS, contextTokens: 25_000, compact: 1 }
+  const w: World = { model: OPUS, contextTokens: 25_000, compact: 1, disk: { 'after-compact-1': [60_000] } }
   world(on, w, [], [])
   await $.session.start(START)
   await turn($, w, 't1', 25_000)
@@ -311,7 +312,7 @@ test('a maxTier that names no model turns suggestions off and says so', { option
   await $.session.start(START)
   await $.prompt.submit(submit('rename foo to bar'))
   expect(w.asked ?? []).toEqual([])
-  expect(w.toasts?.[0]).toMatch(/maxTier.*gpt.*haiku, sonnet or opus/)
+  expect(w.toasts?.[0]).toMatch(/maxTier.*gpt.*haiku, sonnet, opus or fable/)
 })
 
 test('a message from Slack or Telegram is never held up by a question', async ($, on) => {

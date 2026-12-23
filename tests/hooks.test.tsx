@@ -465,8 +465,8 @@ test('a long chat is offered once, then again only after it has grown', TRIAL, a
   await turn($, w, 't1', 400_000)
   await turn($, w, 't2', 420_000)
   expect(w.asked?.length).toBe(1)
-  // 400k x $0.20/M x 11 calls, then 58k.
-  expect(w.asked?.[0]).toMatch(/400k tokens.*\$0\.88 on every message.*about \$0\.70 once, then about \$0\.13 a message/)
+  // 400k x $0.20/M x 11 calls, then 120k: a summary, and what loads into every chat.
+  expect(w.asked?.[0]).toMatch(/400k tokens.*\$0\.88 on every message.*about \$0\.70 once, then about \$0\.26 a message/)
   await turn($, w, 't3', 610_000)
   expect(w.asked?.length).toBe(2)
   // "Keep it whole"
