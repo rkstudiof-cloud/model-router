@@ -401,10 +401,11 @@ const CSS = (theme: Theme, moves: boolean): string => {
 export type Theme = 'auto' | 'dark' | 'light'
 
 const sheet = (w: number, h: number, body: string, css: string, id: string): string =>
-  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${f(w)} ${f(h)}" font-family="${UI}">${css}<clipPath id="${id}"><rect width="${f(w)}" height="${f(h)}" rx="14"/></clipPath><g clip-path="url(#${id})"><rect width="${f(w)}" height="${f(h)}" fill="var(--bg)"/>${body}</g></svg>`
+  `<svg xmlns="http://www.w3.org/2000/svg" width="${f(w)}" height="${f(h)}" viewBox="0 0 ${f(w)} ${f(h)}" font-family="${UI}">${css}<clipPath id="${id}"><rect width="${f(w)}" height="${f(h)}" rx="14"/></clipPath><g clip-path="url(#${id})"><rect width="${f(w)}" height="${f(h)}" fill="var(--bg)"/>${body}</g></svg>`
 
 export type Finding = { says: string; why: string }
-export type Page = { top: string; rest: string; findings: Finding[]; isLong: boolean }
+/** `topH` and `restH`: how tall each is drawn. An app gives a drawing that does not say a box 150 pixels high. */
+export type Page = { top: string; topH: number; rest: string; restH: number; findings: Finding[]; isLong: boolean }
 
 /** Two drawings: where you stand, then why. The app's own buttons sit between them. A section shows once it has something to say. */
 export function drawPage(board: Board, o: { width: number; longAt: number; moves?: boolean; theme?: Theme }): Page {
@@ -444,7 +445,9 @@ export function drawPage(board: Board, o: { width: number; longAt: number; moves
   const last = d.chat.at(-1)
   return {
     top: band.h ? sheet(w, band.h, band.svg, css, 'mr-top') : '',
+    topH: Math.ceil(band.h),
     rest: sheet(w, y - G + M, body, css, 'mr-rest'),
+    restH: Math.ceil(y - G + M),
     findings,
     isLong: last !== undefined && last.ctx >= longFrom(last.tier, o.longAt > 0 ? o.longAt : undefined),
   }

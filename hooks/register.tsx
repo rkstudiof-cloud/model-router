@@ -1185,6 +1185,8 @@ export const register: Register = (on, options) => {
         longAt: cfg.longChatTokens,
         isOpening: await read($, opening),
         columns: e.props.bodyColumns,
+        // Measured in the desktop app: 86 cells in 766 pixels.
+        cell: e.surface === 'desktop' ? 8.8 : 8,
         isFull: e.props.placement === 'full',
         isTerminal: e.surface === 'terminal',
         canShare: cfg.sharePoster,

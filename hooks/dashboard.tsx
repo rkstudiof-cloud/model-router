@@ -25,8 +25,9 @@ export type View = {
   longAt: number
   /** The drawing that opens the pane: the only one that moves. */
   isOpening: boolean
-  /** Cells across the pane. */
+  /** Cells across the pane, and about how many pixels each is. */
   columns: number
+  cell: number
   isFull: boolean
   /** What the terminal has room for; the apps lay out by themselves. */
   isTerminal: boolean
@@ -52,12 +53,13 @@ export function drawDashboard(els: ElementTable, v: View, act: Act) {
     const { Select, Input } = els
     const all = headlines(r, b.at)
     const lead = all.find(h => h.id === v.prefs.headline) ?? all[0]!
+    const cardW = Math.max(240, Math.min(440, Math.floor((v.columns * v.cell) / 4) * 4))
     return (
       <Box flexDirection="column" gap={1}>
         <Text bold>Your card</Text>
         <Text dimColor>Totals only. No messages, files or project names are ever on it.</Text>
         {Svg ? (
-          <Svg source={posterSvg(r, b.at, { ...v.prefs, headline: lead.id }).replace(/ width="1080" height="1350"/, '')} alt={`${lead.figure} ${lead.says}`} />
+          <Svg source={posterSvg(r, b.at, { ...v.prefs, headline: lead.id })} width={cardW} height={cardW * 1.25} alt={`${lead.figure} ${lead.says}`} />
         ) : (
           <Text>
             {lead.figure} {lead.says}
@@ -74,8 +76,7 @@ export function drawDashboard(els: ElementTable, v: View, act: Act) {
     )
   }
 
-  // An app cell is about 8 pixels across.
-  const page = drawPage(b, { width: Math.max(340, Math.min(1180, v.columns * 8)), longAt: v.longAt, moves: v.isOpening })
+  const page = drawPage(b, { width: Math.max(340, Math.min(1180, Math.floor(v.columns * v.cell))), longAt: v.longAt, moves: v.isOpening })
   const buttons = (
     <Box flexDirection="row" flexWrap="wrap" gap={1}>
       {page.isLong ? <Button key="compact" variant="primary" label="Compact this chat" onPress={act.compact} /> : null}
@@ -90,9 +91,9 @@ export function drawDashboard(els: ElementTable, v: View, act: Act) {
     const say = (list: typeof page.findings) => list.map(x => `${x.says}. ${x.why}`).join(' ')
     return (
       <Box flexDirection="column" gap={1}>
-        {page.top ? <Svg source={page.top} alt={first ? say([first]) : ''} isInteractive /> : null}
+        {page.top ? <Svg source={page.top} height={page.topH} alt={first ? say([first]) : ''} isInteractive /> : null}
         {buttons}
-        <Svg source={page.rest} alt={say(page.top ? others : page.findings)} isInteractive />
+        <Svg source={page.rest} height={page.restH} alt={say(page.top ? others : page.findings)} isInteractive />
         {note}
       </Box>
     )

@@ -483,13 +483,28 @@ test('a turn a skill ran on another model does not make it the chat\'s model', {
   expect(steps[1]?.model).toBe(OPUS)
 })
 
-test('the card fits the pane it is drawn in', async ($, on) => {
-  const w: World = { model: OPUS, contextTokens: 2000, now: NOW, disk: { 'lifetime-stats-3': TOTALS } }
+test('every drawing says how big it is, and fits its pane', async ($, on) => {
+  const w: World = { model: OPUS, contextTokens: 2000, now: NOW, limits: [{ kind: 'seven_day', percentUsed: 40, resetsAt: iso(NOW + 6 * DAY) }], disk: { 'lifetime-stats-3': TOTALS } }
   world(on, w, [], [])
   await $.session.start(START)
-  await command($, 'poster')
-  const ui = await $.ui.mount({ plugin: 'model-router', surface: 'desktop', component: 'Pane', requestId: 'model-router', props: { ...PANE, bodyColumns: 50, placement: 'dock' } } as never)
-  const card = (await ui.find({ type: 'Svg' })) as unknown as { props: { source: string } }
-  expect(card.props.source.slice(0, 160)).toMatch(/viewBox="0 0 1080 1350" font-family/)
-  await ui.unmount()
+  type Drawn = { props: { source: string; width?: number; height?: number } }
+  for (const surface of ['desktop', 'vscode', 'mobile'] as const)
+    for (const bodyColumns of [42, 86, 200]) {
+      for (const page of ['dashboard', 'poster']) {
+        await command($, page)
+        const ui = await $.ui.mount({ plugin: 'model-router', surface, component: 'Pane', requestId: 'model-router', props: { ...PANE, bodyColumns, placement: 'dock' } } as never)
+        const drawn = (await ui.findAll({ type: 'Svg' })) as unknown as Drawn[]
+        expect(drawn.length).toBe(page === 'poster' ? 1 : 2)
+        for (const { props } of drawn) {
+          const [, w, h] = /^<svg [^>]*?width="([\d.]+)" height="([\d.]+)"/.exec(props.source.replace(/viewBox="[^"]*" /, '')) ?? []
+          const [, vw, vh] = /viewBox="0 0 ([\d.]+) ([\d.]+)"/.exec(props.source) ?? []
+          expect([w, h]).toEqual([vw, vh])
+          // Without a height of its own an app draws it 150 pixels high.
+          const width = props.width ?? Number(w)
+          expect(Math.abs(props.height! / width - Number(h) / Number(w)) < 0.01).toBe(true)
+          expect(width <= Math.max(340, bodyColumns * 8.9)).toBe(true)
+        }
+        await ui.unmount()
+      }
+    }
 })
