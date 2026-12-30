@@ -2,7 +2,7 @@ import { mock } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On, SessionContextUsage, TurnStepInput } from 'claude-code'
 
-export type World = { model: string; contextTokens: number; classify?: string; classifyThrows?: boolean; answer?: 'switch' | 'stay' | 'always' | 'dismiss'; asked?: string[]; judge?: string; judgeThrows?: boolean; judged?: string[]; sized?: string[]; toasts?: string[]; compact?: 0 | 1 | 2; commands?: string[]; commandFails?: boolean; cacheRead?: number; spent?: number; callCost?: number; disk?: Record<string, unknown>; diskFails?: boolean; ttl?: '5m' | '1h'; answers?: string; limits?: { kind: string; percentUsed: number; resetsAt?: string }[]; separate?: string; compactAnswer?: RegExp; notes?: string[]; tools?: { name: string; input: unknown }[]; bash?: { stdout: string; stderr?: string; isError?: boolean; text?: string }; ran?: string[][]; files?: Record<string, string>; opened?: string[]; breakdown?: SessionContextUsage['breakdown']; options?: string[][]; now?: number }
+export type World = { model: string; contextTokens: number; classify?: string; classifyThrows?: boolean; answer?: 'switch' | 'stay' | 'always' | 'dismiss'; asked?: string[]; started?: Record<string, unknown>[]; judge?: string; judgeThrows?: boolean; judged?: string[]; sized?: string[]; toasts?: string[]; compact?: 0 | 1 | 2; commands?: string[]; commandFails?: boolean; cacheRead?: number; spent?: number; callCost?: number; disk?: Record<string, unknown>; diskFails?: boolean; ttl?: '5m' | '1h'; answers?: string; limits?: { kind: string; percentUsed: number; resetsAt?: string }[]; separate?: string; compactAnswer?: RegExp; notes?: string[]; tools?: { name: string; input: unknown }[]; bash?: { stdout: string; stderr?: string; isError?: boolean; text?: string }; ran?: string[][]; files?: Record<string, string>; opened?: string[]; breakdown?: SessionContextUsage['breakdown']; options?: string[][]; now?: number }
 
 // The engine beneath the plugin: each hook answers a call the mod makes on `$`.
 export function world(on: On, w: World, steps: TurnStepInput[], statuses: string[]) {
@@ -30,6 +30,11 @@ export function world(on: On, w: World, steps: TurnStepInput[], statuses: string
   on('session.compact', (_, e) => ({ messages: e.messages }) as never)
   on('session.end', (_, e) => ({ sessionId: e.sessionId }) as never)
   on('command.register', () => ({ value: { command: 'router' } }))
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__model-router__${e.name}` } }) as never)
+  on('tool.call', { tool: 'mcp__ccd_session__start_session' }, (_, e) => {
+    ;(w.started ??= []).push(e as never)
+    return { result: 'started' } as never
+  })
   on('agent.register', (_, e) => ({ value: { agent: `model-router:${e.name}` } }))
   on('session.model', () => ({ value: w.model }))
   on('session.usage', () => ({

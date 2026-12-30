@@ -176,6 +176,7 @@ declare module 'claude-code' {
       decision: Shaped<Decision | null>
       mode: RouterMode
       forced: Forced | null
+      ownEffort: string | null
       stats: Shaped<RouterStats>
       failStreak: number
       sessionModel: string | null
