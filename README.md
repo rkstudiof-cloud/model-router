@@ -116,7 +116,8 @@ With `suggestModels` on, for each message you type, the router:
 7. **Locks the model for the whole turn**, so tool steps never switch models mid-turn.
 8. **Learns from your reactions.** With `judgeReactions`, after each turn Haiku reads your next message against the reply it answers and records *accepted*, *correction*, *doubt* or *none*. A kind of task you correct clearly more often than the rest (at least 20 judged replies, beyond a 95% range) gets one more level of effort. `/router quality` shows the rates. Signals stay in the plugin's local store; the call sends the end of the reply and your message to Haiku.
 9. **Learns from results.** Test, lint and build runs in the main chat count for or against the model that did the work. With `tryCheaper`, about one suitable message in five asks to try the next cheaper model. Once both have at least 20 results on a kind of task and the cheaper one does as well, it becomes the pick for it. Security, migrations, architecture and hard debugging are never tried or moved.
-10. **Suggests delegation** with a short note only the model reads:
+10. **Sizes the chats Claude starts.** Where Claude can start a session itself, the router reads the brief, fills in the model and effort nobody named, and says so. The new chat keeps that level for its first task without asking, and its test runs and your reactions teach the router as any other chat's do. A chat cannot start a stronger one than itself. Of the brief only a mark is stored, not its words. The tool `size_tasks` tells the level of planned work beforehand, for a list of tasks or a coordinator chat.
+11. **Suggests delegation** with a short note only the model reads:
    - broad codebase search → `model-router:scout` (Haiku, read-only, returns a summary)
    - several independent parts → parallel `model-router:builder` subagents (Sonnet, at most 4)
    - design-heavy work → `model-router:architect` (Opus, read-only) plans first

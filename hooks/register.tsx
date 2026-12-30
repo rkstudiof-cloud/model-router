@@ -86,6 +86,8 @@ import { applyProof, checkResult, recordOf, trialOf } from './evidence'
 import { addReadings, drawnLimits, freshest, limitNotice, longChatLimit, readLimits, worst } from './limits'
 import type { Readings } from './limits'
 import { isMood, posterPage } from './poster'
+import { START_TOOL, findStart, isSizable, markOf, startWith, startsOf } from './start'
+import type { StartInput } from './start'
 import { loadedConnectors, readSetup, usedName } from './setup'
 import type { Used } from './setup'
 
@@ -101,6 +103,7 @@ const forced = atom({ plugin: 'model-router', key: 'forced' } as const, null as 
 const failStreak = atom({ plugin: 'model-router', key: 'failStreak' } as const, 0)
 const sessionModel = atom({ plugin: 'model-router', key: 'sessionModel' } as const, null as string | null)
 const running = atom({ plugin: 'model-router', key: 'running' } as const, null as ModelTier | null)
+const ownEffort = atom({ plugin: 'model-router', key: 'ownEffort' } as const, null as string | null)
 const lock = atom({ plugin: 'model-router', key: 'lock' } as const, null as TurnLock | null)
 const lastTurn = atom({ plugin: 'model-router', key: 'lastTurn' } as const, null as LastTurn | null)
 const reaction = atom({ plugin: 'model-router', key: 'reaction' } as const, null as string | null)
@@ -145,6 +148,8 @@ const DAYS = 'days-1'
 const READINGS = 'limit-readings-1'
 const AFTER = 'after-compact-1'
 const FEEDBACK = 'quality-signals-2'
+/** Chats that were started lately, and the model each was given: a mark of the brief, never its words. */
+const STARTS = 'started-chats-1'
 /** Where 0.3.0 kept signals, with message text. */
 const OLD_FEEDBACK = 'quality-signals-1'
 const FEEDBACK_MAX = 2000
@@ -320,6 +325,24 @@ async function recordTurn(
     await addFeedback($, { signal: check === 'passed' ? 'checks-passed' : 'checks-failed', tier: ran, routed: turn.routed, ...(turn.source ? { source: turn.source } : {}), ...(turn.kind ? { kind: turn.kind } : {}), by: 'checks', snippet: '' })
   }
   await update($, lastTurn, () => turn)
+}
+
+/**
+ * How strong a model a whole task needs, for a chat that has not begun. A brief is long and names many files,
+ * which misleads the keyword rules, so Haiku reads it first and the rules only stand in for it.
+ */
+async function sizeTask($: EngineInterface, cfg: Config, text: string): Promise<Decision> {
+  const pinned = await read($, forced)
+  const { guess } = decide({ text, last: null, forced: null, failStreak: 0, maxTier: cfg.maxTier, escalateAfter: cfg.escalateAfter })
+  if (pinned !== null) return { ...pinned, delegate: 'inline', reason: 'forced with /router force', source: 'forced' }
+  const label = cfg.useClassifier ? parseTask(await askHaiku($, TASK_SYSTEM, taskPrompt(undefined, text), 2 * cfg.classifierTimeoutMs)) : undefined
+  // "several" is about sharing work out in one chat; a brief of its own is one job.
+  const g = label === undefined || label === 'several' ? guess : fromClassifier(label, guess)
+  let d: Decision = { tier: minOf(g.tier, cfg.maxTier), effort: g.effort, delegate: 'inline', reason: g.reason, source: g === guess ? (guess.confident ? 'heuristic' : 'default') : 'classifier' }
+  const evidence = ((await $.store.get(FEEDBACK).catch(() => undefined)) as Feedback[] | undefined) ?? []
+  if (cfg.judgeReactions) d = raiseIfTroubled(d, troubledKinds(evidence))
+  if (cfg.tryCheaper) d = applyProof(d, evidence)
+  return d
 }
 
 /** What this chat would hold once compacted: as seen here before, or its own setup and a summary. */
@@ -651,7 +674,21 @@ export const register: Register = (on, options) => {
     await $.store.get(PRICES).then(loadPriceScales).catch(() => undefined) // else the list prices will do
     await $.store.delete(OLD_FEEDBACK).catch(() => undefined)
     if (!cfg.keepMessageText) await dropStoredText($)
-    if (cfg.suggestModels) await registerAgents($)
+    if (cfg.suggestModels) {
+      await registerAgents($)
+      await $.tool.register({
+        name: 'size_tasks',
+        description:
+          'Says which model and effort the model router would give a chat for each task, before it is started. Use it to show the level of planned work. A chat you start gets its level from the router anyway: leave model and effort out of the start unless the person chose them.',
+        inputSchema: {
+          type: 'object',
+          properties: { tasks: { type: 'array', maxItems: 20, items: { type: 'object', properties: { id: { type: 'string' }, text: { type: 'string', description: 'The whole brief, or its first 4,000 characters' } }, required: ['id', 'text'] } } },
+          required: ['tasks'],
+        },
+        isReadOnly: true,
+        isConcurrencySafe: true,
+      })
+    }
     if (cfg.badMaxTier !== undefined) $.ui.toast(`Model router: the setting maxTier is "${cfg.badMaxTier}". Use haiku, sonnet, opus or fable. Suggestions are off until then.`, { timeoutMs: 12_000 })
     try {
       const model = await $.session.model()
@@ -684,6 +721,18 @@ export const register: Register = (on, options) => {
       // A command that asks the model runs as you set the session, not on the last message's pick.
       await update($, decision, () => null)
       return next(e)
+    }
+    // The first message of a chat that Claude started: its level was settled when it was. Nobody may be there to ask.
+    if (cfg.suggestModels && (await read($, decision)) === null && (await read($, messages)).length === 0) {
+      const given = findStart(await $.store.get(STARTS).catch(() => undefined), e.text, await $.clock.now())
+      if (given !== undefined) {
+        const now = await $.session.model()
+        await update($, sessionModel, () => now)
+        await update($, decision, () => given)
+        await logDecision($, '', given)
+        $.ui.status(`router: ${LABEL[given.tier]} · ${given.effort}`)
+        return next(e)
+      }
     }
     // Nobody typed this: a notification, a schedule, another session. There is no one to ask and
     // nothing to judge. Its turn carries on with the model and effort of the work it belongs to.
@@ -872,6 +921,9 @@ export const register: Register = (on, options) => {
     let target: { model?: ModelTier; effort?: Effort } | null = null
     try {
       if (e.agentId === undefined) {
+        // What you set the chat to, before the router touches it: no chat it starts can go above that.
+        const own = typeof e.effort === 'string' ? e.effort : null
+        if ((await read($, ownEffort)) !== own) await update($, ownEffort, () => own)
         const m = await read($, mode)
         const f = await read($, forced)
         if (m === 'auto' || f !== null) {
@@ -967,6 +1019,37 @@ export const register: Register = (on, options) => {
       // Accounting never breaks a turn.
     }
     return res
+  })
+
+  // A tool for planned work: the same sizing a started chat gets.
+  on('tool.run', { tool: `mcp__${P}__size_tasks` }, async ($, e) => {
+    const tasks = ((e as unknown as { tasks?: { id: string; text: string }[] }).tasks ?? []).slice(0, 20)
+    const sized = await Promise.all(
+      tasks.map(async t => {
+        const d = await sizeTask($, cfg, String(t.text ?? ''))
+        return { id: t.id, model: d.tier, effort: d.effort, why: d.reason, level: `${LABEL[d.tier]}, ${d.effort}` }
+      }),
+    )
+    return { result: JSON.stringify(sized) } as never
+  })
+
+  // A chat that Claude starts: the router fills in the model and effort nobody named, and remembers them for that chat.
+  on('tool.call', { tool: START_TOOL }, async ($, e, next) => {
+    const call = e as unknown as StartInput
+    let add = {}
+    try {
+      if (cfg.suggestModels && isSizable(call) && (await read($, mode)) !== 'off') {
+        const text = String(call.prompt)
+        const start = startWith(await sizeTask($, cfg, text), call, { model: await $.session.model(), effort: (await read($, ownEffort)) ?? undefined })
+        add = start.add
+        const at = await $.clock.now()
+        await change($, STARTS, prev => [...startsOf(prev, at), { at, mark: markOf(text), decision: start.decision }].slice(-40))
+        $.ui.toast(`Model router: "${String(call.title ?? 'New chat').slice(0, 60)}" goes to ${LABEL[start.decision.tier]} at ${start.decision.effort} effort (${start.decision.reason}).`)
+      }
+    } catch {
+      add = {} // Sizing never stands in the way of a start.
+    }
+    return next({ ...e, ...add })
   })
 
   // How test, lint and build runs of the main chat ended. The call and its result pass through untouched.
